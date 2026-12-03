@@ -1,8 +1,11 @@
 {application, fairslot,
  [{description, "FairSlot distributed booking back-end"},
-  {vsn, "0.1.0"},
-  {registered, []},
+  {vsn, "0.2.0"},
+  {registered, [fairslot_sup, fairslot_map, fairslot_gateway, fairslot_failover,
+                fairslot_coordinator, fairslot_decision_log]},
+  {mod, {fairslot_app, []}},
   {applications, [kernel, stdlib]},
+  %% Policy defaults live in fairslot_config; override any of them here or with -fairslot Key Value.
   {env, []},
   {modules, []}
  ]}.
