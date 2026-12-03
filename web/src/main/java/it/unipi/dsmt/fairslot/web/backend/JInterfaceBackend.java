@@ -7,16 +7,19 @@ import com.ericsson.otp.erlang.OtpErlangExit;
 import com.ericsson.otp.erlang.OtpErlangLong;
 import com.ericsson.otp.erlang.OtpErlangMap;
 import com.ericsson.otp.erlang.OtpErlangObject;
+import com.ericsson.otp.erlang.OtpErlangPid;
 import com.ericsson.otp.erlang.OtpErlangTuple;
 import com.ericsson.otp.erlang.OtpMbox;
 import com.ericsson.otp.erlang.OtpNode;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -28,7 +31,9 @@ import java.util.logging.Logger;
  *
  * <p>Each call uses a fresh mailbox, so concurrent servlet threads never see each other's
  * replies. On a timeout or a routing error it refreshes the partition map and resends once
- * with the same request ID; the back-end's duplicate detection makes that safe.
+ * with the same request ID; the back-end's duplicate detection makes that safe. When a
+ * {@code partition_moved} event arrives, requests waiting on the old owner are resent to the
+ * new one at once, so a failover costs the user the detection time, not an extra timeout.
  */
 public class JInterfaceBackend implements BookingBackend {
 
@@ -36,6 +41,9 @@ public class JInterfaceBackend implements BookingBackend {
     static final String EVENTS_MAILBOX = "events";
     private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority");
     private static final Logger LOG = Logger.getLogger(JInterfaceBackend.class.getName());
+    /** Wakes a waiting request whose node lost its partition; also returned by {@link #request}. */
+    static final OtpErlangAtom REROUTE = new OtpErlangAtom("fs_reroute");
+    private static final int MAX_REROUTES = 3;
 
     private final OtpNode node;
     private final List<String> erlangNodes;
@@ -43,7 +51,10 @@ public class JInterfaceBackend implements BookingBackend {
     private final OtpMbox eventsMbox;
     private final Thread eventsThread;
     private final List<EventListener> listeners = new CopyOnWriteArrayList<>();
+    /** Mailbox of each request waiting for a reply -> the node it was sent to. */
+    private final Map<OtpErlangPid, String> inFlight = new ConcurrentHashMap<>();
     private volatile PartitionMap map;
+    private volatile String lastNewOwner;
     private volatile boolean closed;
 
     /**
@@ -84,33 +95,53 @@ public class JInterfaceBackend implements BookingBackend {
     @Override
     public Map<String, Object> call(String requestId, String userId, Op op) throws BackendException {
         PartitionMap current = partitionMap();
-        BackendException last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            if (attempt > 0) {
-                current = refreshPartitionMap();
-            }
+        int retries = 0;
+        int reroutes = 0;
+        while (true) {
             String target = op.name().equals("book_bundle") ? current.coordinator() : current.nodeFor(op.resourceId());
-            OtpErlangObject reply = request(target, requestId, current.epoch(), userId, op);
-            if (reply == null) {
-                last = new BackendException(BackendException.UNAVAILABLE, "no reply from " + target);
+            OtpErlangObject reply = request(target, requestId, current.epoch(), userId, op, true);
+            if (reply == REROUTE && reroutes++ < MAX_REROUTES) {
+                // A partition_moved event already told us the new owner: resend now, same ReqId.
+                current = partitionMap();
                 continue;
             }
-            try {
-                return result(reply);
-            } catch (BackendException e) {
-                if (!RETRY_REASONS.contains(e.reason())) {
-                    throw e;
+            BackendException last;
+            if (reply == null || reply == REROUTE) {
+                last = new BackendException(BackendException.UNAVAILABLE, "no reply from " + target);
+            } else {
+                try {
+                    return result(reply);
+                } catch (BackendException e) {
+                    if (!RETRY_REASONS.contains(e.reason())) {
+                        throw e;
+                    }
+                    last = e;
                 }
-                last = e;
             }
+            if (retries++ >= 1) {
+                throw last;
+            }
+            current = refreshPartitionMap();
         }
-        throw last;
     }
 
-    /** Sends one request and waits for its reply; null on timeout or if the node is down. */
-    OtpErlangObject request(String target, String requestId, long epoch, String userId, Op op) {
+    /**
+     * Sends one request and waits for its reply; null on timeout or if the node is down.
+     * With {@code reroutable}, returns {@link #REROUTE} as soon as a partition_moved event
+     * moves {@code target}'s partition away, instead of waiting for the timeout.
+     */
+    OtpErlangObject request(String target, String requestId, long epoch, String userId, Op op, boolean reroutable) {
         OtpMbox mbox = node.createMbox();
         try {
+            if (reroutable) {
+                // Register before looking at the map: either the event handler sees this
+                // request, or this request sees the map the handler already changed.
+                inFlight.put(mbox.self(), target);
+                PartitionMap now = map;
+                if (now == null || now.epoch() > epoch) {
+                    return REROUTE;
+                }
+            }
             OtpErlangObject msg = new OtpErlangTuple(new OtpErlangObject[] {
                     new OtpErlangAtom("fs_req"), binary(requestId), new OtpErlangLong(epoch),
                     mbox.self(), binary(userId), ErlangCodec.encodeOp(op)});
@@ -125,6 +156,9 @@ public class JInterfaceBackend implements BookingBackend {
                 if (isReplyTo(in, requestId)) {
                     return ((OtpErlangTuple) in).elementAt(2);
                 }
+                if (REROUTE.equals(in)) {
+                    return REROUTE;
+                }
                 LOG.warning(() -> "Ignoring unexpected message " + in);
             }
             return null;
@@ -132,6 +166,7 @@ public class JInterfaceBackend implements BookingBackend {
             LOG.log(Level.WARNING, "Request " + requestId + " to " + target + " failed", e);
             return null;
         } finally {
+            inFlight.remove(mbox.self());
             mbox.close();
         }
     }
@@ -173,11 +208,25 @@ public class JInterfaceBackend implements BookingBackend {
 
     /** Asks the configured nodes, in order, until one answers. */
     synchronized PartitionMap refreshPartitionMap() throws BackendException {
-        for (String candidate : erlangNodes) {
-            OtpErlangObject reply = request(candidate, "map-" + UUID.randomUUID(), 0, "web", Op.partitionMap());
+        // After a failover, ask the node that took over first: the old owner may be down
+        // and would cost a full timeout.
+        Set<String> candidates = new LinkedHashSet<>();
+        if (lastNewOwner != null) {
+            candidates.add(lastNewOwner);
+        }
+        candidates.addAll(erlangNodes);
+        boolean sawStale = false;
+        for (String candidate : candidates) {
+            OtpErlangObject reply = request(candidate, "map-" + UUID.randomUUID(), 0, "web", Op.partitionMap(), false);
             if (reply != null) {
                 try {
                     PartitionMap fresh = PartitionMap.fromReply(result(reply));
+                    PartitionMap known = map;
+                    if (known != null && fresh.epoch() < known.epoch()) {
+                        LOG.warning(() -> candidate + " has an older map (epoch " + fresh.epoch() + ")");
+                        sawStale = true;
+                        continue;   // a node that missed the failover: ask the next one
+                    }
                     map = fresh;
                     LOG.info(() -> "Partition map epoch " + fresh.epoch() + " from " + candidate);
                     return fresh;
@@ -186,7 +235,11 @@ public class JInterfaceBackend implements BookingBackend {
                 }
             }
         }
-        throw new BackendException(BackendException.UNAVAILABLE, "no Erlang node answered " + erlangNodes);
+        PartitionMap known = map;
+        if (sawStale && known != null) {
+            return known;   // only stale answers: keep the newer map we already have
+        }
+        throw new BackendException(BackendException.UNAVAILABLE, "no Erlang node answered " + candidates);
     }
 
     /** Forwards {@code {fs_event, Type, Map}} messages to the listeners until closed. */
@@ -201,7 +254,7 @@ public class JInterfaceBackend implements BookingBackend {
                     String type = ((OtpErlangAtom) t.elementAt(1)).atomValue();
                     Map<String, Object> data = ErlangCodec.decodeMap((OtpErlangMap) t.elementAt(2));
                     if (type.equals("partition_moved")) {
-                        map = null;   // failover: the next call fetches the new owner (contract §4)
+                        onPartitionMoved(data);
                     }
                     for (EventListener l : listeners) {
                         try {
@@ -221,6 +274,38 @@ public class JInterfaceBackend implements BookingBackend {
                 LOG.log(Level.WARNING, "Bad event", e);
             }
         }
+    }
+
+    /**
+     * Failover (contract §5, {@code #{epoch, partition, node}}): applies the move to the map
+     * and wakes the requests waiting on the old owner, so they are resent to the new one at
+     * once instead of after the 5 s timeout. Events older than the map are ignored.
+     */
+    void onPartitionMoved(Map<String, Object> data) {
+        long epoch = ((Number) data.get("epoch")).longValue();
+        String partition = String.valueOf(data.get("partition"));
+        String newOwner = String.valueOf(data.get("node"));
+        String oldOwner;
+        synchronized (this) {   // same lock as refreshPartitionMap, so a refresh cannot undo the move
+            PartitionMap m = map;
+            if (m != null && epoch <= m.epoch()) {
+                return;
+            }
+            oldOwner = m == null ? null : m.partitions().get(partition);
+            if (m == null || m.coordinator().equals(oldOwner)) {
+                map = null;   // the coordinator moved too: the next call fetches a full map
+            } else {
+                map = m.withOwner(epoch, partition, newOwner);
+            }
+            lastNewOwner = newOwner;
+        }
+        LOG.info(() -> "Partition " + partition + " moved to " + newOwner + " (epoch " + epoch + ")");
+        inFlight.forEach((pid, target) -> {
+            boolean wasOnOldOwner = oldOwner != null ? target.equals(oldOwner) : !target.equals(newOwner);
+            if (wasOnOldOwner) {
+                eventsMbox.send(pid, REROUTE);
+            }
+        });
     }
 
     private static OtpErlangBinary binary(String s) {

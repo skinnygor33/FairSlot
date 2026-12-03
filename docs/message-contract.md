@@ -1,6 +1,6 @@
 # Message contract: web tier ↔ Erlang back-end
 
-> **Status: DRAFT v0.2** — proposed by Roger, to be reviewed by Macarena.
+> **Status: DRAFT v0.3** — proposed by Roger, to be reviewed by Macarena and Ahmad.
 > Change it freely, but bump the version and tell the other person: both sides code
 > against this file.
 >
@@ -8,6 +8,8 @@
 > - v0.2 (23 Nov): event `slot_taken`, so open calendars update when someone else takes a slot;
 >   `availability` returns the IDs of the caller's own holds, bookings and offers, so the UI
 >   recovers them after a page reload.
+> - v0.3 (3 Dec): what `partition_moved` means and how the web tier reroutes on it (§5);
+>   a no-show slot still goes to the waitlist while part of the hour is left (§5).
 
 The web tier (Java) joins the Erlang cluster as a **hidden node** through JInterface
 and exchanges plain Erlang terms with the back-end. Inter-node messages between Erlang
@@ -117,7 +119,20 @@ WebSocket to the affected user's browsers.
 | `checkin_missed` | `#{user, booking_id}` | no check-in 15 min after start; slot released |
 | `slot_freed` | `#{resource_id, slot_start}` | any slot becomes free (refreshes open calendars) |
 | `slot_taken` | `#{resource_id, slot_start}` | a free slot is held or booked (refreshes open calendars) — *added in v0.2* |
-| `partition_moved` | `#{epoch, partition, node}` | failover; web tier refreshes its map |
+| `partition_moved` | `#{epoch, partition, node}` | failover: `partition` is now owned by `node`, from `epoch` on (see below) |
+
+**No-shows and the waitlist** (proposal §2). A missed check-in frees a slot that already
+started. It still goes to the waitlist (`checkin_missed` to the booker, then `offer` to the
+next user) while part of the hour is left, and whoever accepts gets 15 min from then to
+check in. The mock back-end does this; the real one should too.
+
+**Rerouting on `partition_moved`** (proposal §5, "Request routing after a failure"). The
+node that takes over a partition sends this event to the web node as soon as it serves it.
+The web tier then (1) applies the move to its map without asking anyone, ignoring events
+whose `epoch` is not newer than its map, and (2) resends at once, with the same `ReqId`
+and the new epoch, every request still waiting for a reply from the old owner. The user
+sees the failover delay, not an extra 5 s timeout. If the old owner was also the
+coordinator, the web tier fetches a full map instead, asking `node` first.
 
 ## 6. Open questions
 

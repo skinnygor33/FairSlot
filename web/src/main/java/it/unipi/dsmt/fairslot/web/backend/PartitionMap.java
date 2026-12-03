@@ -33,6 +33,13 @@ public record PartitionMap(long epoch, String coordinator, Map<String, String> p
         return coordinator;
     }
 
+    /** The same map with {@code partition} moved to {@code node}, as a partition_moved event says. */
+    PartitionMap withOwner(long newEpoch, String partition, String node) {
+        Map<String, String> moved = new java.util.HashMap<>(partitions);
+        moved.put(partition, node);
+        return new PartitionMap(newEpoch, coordinator, moved, resources);
+    }
+
     @SuppressWarnings("unchecked")
     static PartitionMap fromReply(Map<String, Object> m) {
         return new PartitionMap(((Number) m.get("epoch")).longValue(), (String) m.get("coordinator"),
