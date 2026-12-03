@@ -135,6 +135,33 @@ class MockBackendTest {
     }
 
     @Test
+    void noShowSlotIsOfferedToWaitlistWithFreshCheckIn() throws Exception {
+        String holdId = (String) call("alice", Op.hold(ROOM, SLOT)).get("hold_id");
+        call("alice", Op.confirm(holdId));
+        call("bob", Op.joinWaitlist(ROOM, SLOT));
+
+        clock.set(SLOT + MockBackend.CHECKIN_WINDOW_MS + 1);   // alice did not show up
+        call("dave", Op.quota());                              // any call runs the timers
+        assertTrue(events.contains("checkin_missed:alice"));
+        assertTrue(events.contains("offer:bob"), "the no-show slot goes to the waitlist: " + events);
+
+        String offerId = offerIdOf("bob");
+        String bookingId = (String) call("bob", Op.acceptOffer(offerId)).get("booking_id");
+        clock.advance(10 * 60_000L);   // bob gets his own 15 minutes to check in
+        call("bob", Op.checkIn(bookingId));
+        clock.advance(10 * 60_000L);
+        call("dave", Op.quota());
+        assertTrue(events.stream().noneMatch(e -> e.equals("checkin_missed:bob")), events.toString());
+    }
+
+    private String offerIdOf(String user) throws BackendException {
+        long dayStart = SLOT - (SLOT % (24 * HOUR));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> slots = (List<Map<String, Object>>) call(user, Op.availability(ROOM, dayStart)).get("slots");
+        return (String) slots.stream().filter(s -> s.get("start").equals(SLOT)).findFirst().orElseThrow().get("offer_id");
+    }
+
+    @Test
     void bundleIsAllOrNothing() throws Exception {
         call("bob", Op.hold(PROJ, SLOT));
         List<Op.BundleItem> items = List.of(new Op.BundleItem(ROOM, SLOT), new Op.BundleItem(PROJ, SLOT));

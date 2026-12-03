@@ -60,6 +60,7 @@ public class MockBackend implements BookingBackend {
         long holdExpires;
         String bookingId;
         boolean checkedIn;
+        long checkinBy;   // no check-in by then = no-show
         String offerId;
         long offerExpires;
         final Deque<String> waitlist = new ArrayDeque<>();
@@ -163,7 +164,7 @@ public class MockBackend implements BookingBackend {
             case "release":
                 return release(user, op.stringArg(0));
             case "confirm":
-                return confirm(user, op.stringArg(0));
+                return confirm(user, op.stringArg(0), now);
             case "cancel":
                 return cancel(user, op.stringArg(0), now);
             case "check_in":
@@ -171,7 +172,7 @@ public class MockBackend implements BookingBackend {
             case "join_waitlist":
                 return joinWaitlist(user, op.stringArg(0), op.longArg(1));
             case "accept_offer":
-                return acceptOffer(user, op.stringArg(0));
+                return acceptOffer(user, op.stringArg(0), now);
             case "decline_offer":
                 return declineOffer(user, op.stringArg(0), now);
             case "quota":
@@ -249,7 +250,7 @@ public class MockBackend implements BookingBackend {
         return Map.of();
     }
 
-    private Map<String, Object> confirm(String user, String holdId) throws BackendException {
+    private Map<String, Object> confirm(String user, String holdId, long now) throws BackendException {
         Slot s = holds.get(holdId);
         if (s == null) {
             throw new BackendException(expired.containsKey(holdId) ? "hold_expired" : "not_found");
@@ -257,9 +258,19 @@ public class MockBackend implements BookingBackend {
         requireOwner(s, user);
         holds.remove(holdId);
         s.holdId = null;
-        s.bookingId = "b-" + nextId++;
-        bookings.put(s.bookingId, s);
+        book(s, now);
         return Map.of("booking_id", s.bookingId);
+    }
+
+    /**
+     * Turns the slot into a booking of {@code s.user}. Check-in closes 15 min after the start,
+     * or 15 min after booking for a slot that already started (e.g. taken over from a no-show).
+     */
+    private void book(Slot s, long now) {
+        s.bookingId = "b-" + nextId++;
+        s.checkedIn = false;
+        s.checkinBy = Math.max(s.start, now) + CHECKIN_WINDOW_MS;
+        bookings.put(s.bookingId, s);
     }
 
     private Map<String, Object> cancel(String user, String bookingId, long now) throws BackendException {
@@ -286,7 +297,7 @@ public class MockBackend implements BookingBackend {
         if (now < s.start - CHECKIN_WINDOW_MS) {
             throw new BackendException("too_early");
         }
-        if (now > s.start + CHECKIN_WINDOW_MS) {
+        if (now > s.checkinBy) {
             throw new BackendException("too_late");
         }
         s.checkedIn = true;
@@ -307,7 +318,7 @@ public class MockBackend implements BookingBackend {
         return Map.of("position", (long) s.waitlist.size());
     }
 
-    private Map<String, Object> acceptOffer(String user, String offerId) throws BackendException {
+    private Map<String, Object> acceptOffer(String user, String offerId, long now) throws BackendException {
         Slot s = offers.get(offerId);
         if (s == null) {
             throw new BackendException(expired.containsKey(offerId) ? "offer_expired" : "not_found");
@@ -316,8 +327,7 @@ public class MockBackend implements BookingBackend {
         reserveQuota(user, 1);
         offers.remove(offerId);
         s.offerId = null;
-        s.bookingId = "b-" + nextId++;
-        bookings.put(s.bookingId, s);
+        book(s, now);
         return Map.of("booking_id", s.bookingId);
     }
 
@@ -360,8 +370,7 @@ public class MockBackend implements BookingBackend {
         List<String> ids = new ArrayList<>();
         for (Slot s : wanted) {
             s.user = user;
-            s.bookingId = "b-" + nextId++;
-            bookings.put(s.bookingId, s);
+            book(s, now);
             ids.add(s.bookingId);
             event("slot_taken", Map.of("resource_id", s.resourceId, "slot_start", s.start));
         }
@@ -392,7 +401,7 @@ public class MockBackend implements BookingBackend {
             }
         }
         for (Slot s : new ArrayList<>(bookings.values())) {
-            if (!s.checkedIn && now > s.start + CHECKIN_WINDOW_MS) {
+            if (!s.checkedIn && now > s.checkinBy) {
                 bookings.remove(s.bookingId);
                 event("checkin_missed", Map.of("user", s.user, "booking_id", s.bookingId));
                 s.bookingId = null;
@@ -401,10 +410,13 @@ public class MockBackend implements BookingBackend {
         }
     }
 
-    /** The slot became free: offer it to the first waiting user, or announce it. */
+    /**
+     * The slot became free: offer it to the first waiting user, or announce it. A no-show
+     * frees a slot that already started; it is still offered while some of the hour is left.
+     */
     private void freed(Slot s, long now) {
         s.user = null;
-        if (now < s.start + CHECKIN_WINDOW_MS && !s.waitlist.isEmpty()) {
+        if (now < s.start + HOUR && !s.waitlist.isEmpty()) {
             s.user = s.waitlist.pollFirst();
             s.offerId = "o-" + nextId++;
             s.offerExpires = now + OFFER_MS;

@@ -7,19 +7,33 @@ with **PASS** (exit code 0) or **FAIL** (exit code 1). Only a JDK 17+ is needed:
 ```sh
 java demo/Demo1Contention.java [baseUrl] [clients] [resourceId] [date]
 java demo/Demo2Quota.java [baseUrl] [user] [sessions] [requestsPerSession] [date] [--keep]
+java demo/Demo3Waitlist.java [baseUrl] [resourceId] [date]          # cancellation, seconds
+java demo/Demo3Waitlist.java [baseUrl] [resourceId] --no-show       # missed check-in, ~16 min
+java demo/Demo4Bundle.java [baseUrl] [room] [equipment] [date] [racers]
 ```
 
 | # | Scenario | Script | Status |
 |---|---|---|---|
 | 1 | Contention: many students, one slot | `Demo1Contention.java` | ready |
 | 2 | Quota: one student, many sessions | `Demo2Quota.java` | ready |
-| 3 | Waitlist and no-show: live offer in the browser | — | week 4 (Roger); works by hand in the UI already |
-| 4 | Bundle booking: room + projector on two nodes | — | week 4 (Roger) |
-| 5 | Failure: kill a node, including the coordinator mid-bundle | — | week 4 |
+| 3 | Waitlist and no-show: live offer in the browser | `Demo3Waitlist.java` | ready |
+| 4 | Bundle booking: room + projector on two nodes | `Demo4Bundle.java` | ready |
+| 5 | Failure: kill a node, including the coordinator mid-bundle | — | week 4 (Ahmad) |
 
 Defaults target `http://localhost:8080` and tomorrow's date, using the demo accounts
 (`student01`..`student50`, password `fairslot`). On the cloud VMs, pass the web VM's URL
-as the first argument.
+as the first argument. Accounts used: demo 1 `student01`–`30`, demo 2 `student50`,
+demo 3 `student41`–`43`, demo 4 `student31`–`40` and `student44`–`49`.
+
+**Demo 3** listens on `/ws` with each waiting student's session, like their open browser
+tab, so it checks the offer is *pushed*, not polled. In the presentation, also open the
+UI as `student42` to show the offer popping up. `--no-show` books the hour that is running
+now and waits for the booker's check-in deadline; start it ~15 min before showing it.
+
+**Demo 4** exercises 2PC across nodes only if the room and the equipment are owned by
+different nodes. The proposal (§3) partitions rooms by building and the equipment pool
+separately; check the real partition map before the demo and pass another room if needed.
+On the mock back-end the same script checks the API behaviour.
 
 Example run against the dev server (mock back-end), 23 Nov 2026:
 
@@ -39,4 +53,34 @@ Results of 18 simultaneous requests:
   quota_exceeded    8
 Quota after: 10/10 hours
 PASS: the weekly quota was never exceeded.
+```
+
+Demos 3 and 4 against the dev server (mock back-end), 3 Dec 2026:
+
+```
+Demo 3 - waitlist and cancellation on room:B1-102
+student41 booked it: b-2
+student42 joins the waitlist: position 1
+student43 joins the waitlist: position 2
+student41 cancels: HTTP 200
+LIVE  student42 receives an offer after 18 ms: {"type":"offer",...,"offer_id":"o-3",...}
+      student43 (position 2) received nothing yet: OK
+student42 declines the offer: HTTP 200
+LIVE  student43 receives the offer after 0 ms: {"type":"offer",...,"offer_id":"o-4",...}
+student43 accepts: booked b-5
+PASS: the freed slot went down the waitlist in order, with live offers.
+
+Demo 4 - bundle booking: room:B2-201 + equip:proj-01 on 2026-12-04
+1) student44 books room:B2-201 + equip:proj-01 at 2026-12-04T08:00
+   HTTP 201 {"booking_ids":["b-6","b-7"],"bundle_id":"x-8"}
+   both now booked (seen by student49): OK
+2) student45 holds equip:proj-01 at 2026-12-04T09:00 (HTTP 201)
+   student46 asks for room:B2-201 + equip:proj-01 at the same hour: HTTP 409 {"error":"slot_taken",...}
+   room:B2-201 is still free: OK (not half-booked)
+   student46's quota 0 -> 0 hours: OK
+3) 10 students send the same bundle for 2026-12-04T10:00 at the same instant
+     bundle booked    1
+     slot_taken       9
+   student32 has both resources: OK
+PASS: bundles are all-or-nothing, also under contention.
 ```
