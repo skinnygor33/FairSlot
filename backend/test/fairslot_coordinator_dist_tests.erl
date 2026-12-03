@@ -20,13 +20,14 @@ setup() ->
     WasAlive = is_alive(),
     WasAlive orelse
         begin
-            {ok, _} = net_kernel:start(list_to_atom("coord_test_" ++ os:getpid()), #{name_domain => shortnames}),
+            %% `localhost`, not the machine's host name, which may not resolve (e.g. on macOS)
+            {ok, _} = net_kernel:start(list_to_atom("coord_test_" ++ os:getpid() ++ "@localhost"), #{name_domain => shortnames}),
             true
         end,
     TestDir = filename:dirname(code:which(fake_participant)),
     Args = ["-pa", TestDir, "-setcookie", atom_to_list(erlang:get_cookie())],
-    {ok, PA, NodeA} = peer:start_link(#{name => peer:random_name(rooms), args => Args}),
-    {ok, PB, NodeB} = peer:start_link(#{name => peer:random_name(equip), args => Args}),
+    {ok, PA, NodeA} = peer:start_link(#{name => peer:random_name(rooms), host => "localhost", args => Args}),
+    {ok, PB, NodeB} = peer:start_link(#{name => peer:random_name(equip), host => "localhost", args => Args}),
     [erpc:call(N, fake_participant, start, [fairslot_gateway, #{}]) || N <- [NodeA, NodeB]],
     Router = fun({resource, <<"room:", _/binary>>}) -> {fairslot_gateway, NodeA};
                 ({resource, _}) -> {fairslot_gateway, NodeB};
@@ -80,11 +81,11 @@ node_down_aborts(#{pb := PB, a := NodeA, b := NodeB}) ->
 %% Distribution needs EPMD. `os:cmd("epmd -daemon")` never returns on Windows (the daemon
 %% keeps the output pipe open), so start it from a throwaway process and poll.
 ensure_epmd() ->
-    case erl_epmd:names() of
+    case erl_epmd:names({127, 0, 0, 1}) of
         {ok, _} -> ok;
         _ ->
             spawn(fun() -> os:cmd("epmd -daemon") end),
-            wait(fun() -> element(1, erl_epmd:names()) =:= ok end)
+            wait(fun() -> element(1, erl_epmd:names({127, 0, 0, 1})) =:= ok end)
     end.
 
 wait(Cond) ->
