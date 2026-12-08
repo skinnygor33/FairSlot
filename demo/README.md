@@ -55,6 +55,14 @@ Quota after: 10/10 hours
 PASS: the weekly quota was never exceeded.
 ```
 
+**Against the real back-end** (8 Dec 2026): demos 1–4 all PASS against Macarena's three
+Erlang nodes (branch `macarena`, all on one PC), with the web tier started as
+`FAIRSLOT_BACKEND=jinterface FAIRSLOT_ERLANG_NODES=fairslot_a@localhost,fairslot_b@localhost,fairslot_c@localhost FAIRSLOT_WEB_NODE=fairslot_web@localhost`.
+The IDs then look like `b-2@rooms-B1`, and demo 4's bundle commits on two nodes
+(`b-1@rooms-B2` on `fairslot_b`, `b-1@equip-pool` on `fairslot_c`). After killing `fairslot_c`,
+the web tier moved `equip-pool` and `quota-2` to `fairslot_a` on the `partition_moved` events,
+and the next hold on the projector was answered in 35 ms.
+
 Demos 3 and 4 against the dev server (mock back-end), 3 Dec 2026:
 
 ```

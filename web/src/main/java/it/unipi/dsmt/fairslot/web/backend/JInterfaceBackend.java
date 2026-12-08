@@ -39,7 +39,7 @@ public class JInterfaceBackend implements BookingBackend {
 
     static final String GATEWAY = "fairslot_gateway";
     static final String EVENTS_MAILBOX = "events";
-    private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority");
+    private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority", BackendException.UNAVAILABLE);
     private static final Logger LOG = Logger.getLogger(JInterfaceBackend.class.getName());
     /** Wakes a waiting request whose node lost its partition; also returned by {@link #request}. */
     static final OtpErlangAtom REROUTE = new OtpErlangAtom("fs_reroute");
@@ -98,7 +98,7 @@ public class JInterfaceBackend implements BookingBackend {
         int retries = 0;
         int reroutes = 0;
         while (true) {
-            String target = op.name().equals("book_bundle") ? current.coordinator() : current.nodeFor(op.resourceId());
+            String target = targetFor(current, op);
             OtpErlangObject reply = request(target, requestId, current.epoch(), userId, op, true);
             if (reply == REROUTE && reroutes++ < MAX_REROUTES) {
                 // A partition_moved event already told us the new owner: resend now, same ReqId.
@@ -135,10 +135,11 @@ public class JInterfaceBackend implements BookingBackend {
         try {
             if (reroutable) {
                 // Register before looking at the map: either the event handler sees this
-                // request, or this request sees the map the handler already changed.
+                // request, or this request sees the map the handler already changed. The
+                // target is compared too, because one epoch can move several partitions.
                 inFlight.put(mbox.self(), target);
                 PartitionMap now = map;
-                if (now == null || now.epoch() > epoch) {
+                if (now == null || now.epoch() > epoch || !target.equals(targetFor(now, op))) {
                     return REROUTE;
                 }
             }
@@ -169,6 +170,15 @@ public class JInterfaceBackend implements BookingBackend {
             inFlight.remove(mbox.self());
             mbox.close();
         }
+    }
+
+    /**
+     * Where an op goes: the coordinator for bundles, else the owner of the resource. Ops that
+     * carry only an ID (confirm, cancel, check-in, offers) have no resource and go to the
+     * coordinator, whose gateway forwards them by the partition named in the ID.
+     */
+    private static String targetFor(PartitionMap m, Op op) {
+        return op.name().equals("book_bundle") ? m.coordinator() : m.nodeFor(op.resourceId());
     }
 
     private static boolean isReplyTo(OtpErlangObject in, String requestId) {
@@ -279,7 +289,10 @@ public class JInterfaceBackend implements BookingBackend {
     /**
      * Failover (contract §5, {@code #{epoch, partition, node}}): applies the move to the map
      * and wakes the requests waiting on the old owner, so they are resent to the new one at
-     * once instead of after the 5 s timeout. Events older than the map are ignored.
+     * once instead of after the 5 s timeout. Events older than the map are ignored, and so are
+     * copies of a move the map already has. One takeover can move several partitions with the
+     * same epoch, and every back-end node pushes its own copy of each event, so an event with
+     * the map's epoch still counts when it names a partition the map has elsewhere.
      */
     void onPartitionMoved(Map<String, Object> data) {
         long epoch = ((Number) data.get("epoch")).longValue();
@@ -288,7 +301,8 @@ public class JInterfaceBackend implements BookingBackend {
         String oldOwner;
         synchronized (this) {   // same lock as refreshPartitionMap, so a refresh cannot undo the move
             PartitionMap m = map;
-            if (m != null && epoch <= m.epoch()) {
+            if (m != null && (epoch < m.epoch()
+                    || (epoch == m.epoch() && newOwner.equals(m.partitions().get(partition))))) {
                 return;
             }
             oldOwner = m == null ? null : m.partitions().get(partition);
