@@ -1,8 +1,12 @@
-// FairSlot browser client: calendar, holds with countdown, waitlist, live offers over
-// WebSocket, group (bundle) bookings and the weekly quota.
+// FairSlot browser client: search card with a day strip, slots shown as fare rows, holds
+// with countdown, waitlist, live offers over WebSocket, group (bundle) bookings and the
+// weekly quota.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
+const HOUR = 3600000;
+const DAYS_SHOWN = 7;
+const LOCALE = 'en-GB';   // the UI is in English: dates too, whatever the browser's language
 
 const state = {
     user: null,
@@ -25,6 +29,7 @@ const MESSAGES = {
     too_late: 'The check-in window has closed.',
     not_holder: 'That is not yours.',
     unavailable: 'The booking service is not answering. Try again in a moment.',
+    bad_credentials: 'Wrong username or password.',
 };
 
 // ------------------------------------------------------------------ HTTP
@@ -56,23 +61,39 @@ async function api(method, path, body) {
 
 // ------------------------------------------------------------------ helpers
 
+function el(tag, className, text) {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+
 function log(text, isError = false) {
-    const li = document.createElement('li');
-    if (isError) li.className = 'error';
-    const when = document.createElement('span');
-    when.className = 'when';
-    when.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    li.append(when, text);
+    const li = el('li', isError ? 'error' : '');
+    const body = el('div');
+    body.append(el('span', 'msg', text),
+        el('span', 'when', new Date().toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit', second: '2-digit' })));
+    li.append(body);
     $('log').prepend(li);
-    while ($('log').children.length > 8) $('log').lastChild.remove();
+    while ($('log').children.length > 10) $('log').lastChild.remove();
+    $('log-empty').hidden = true;
 }
 
 function hour(ms) {
-    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return new Date(ms).toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' });
 }
 
 function dayLabel(ms) {
-    return new Date(ms).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+    return new Date(ms).toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function longDay(isoDate) {
+    return new Date(`${isoDate}T12:00`).toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' });
+}
+
+/** yyyy-mm-dd in local time (toISOString would give the UTC date). */
+function isoDay(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function left(expiresAt) {
@@ -86,10 +107,8 @@ function resourceName(id) {
 }
 
 function button(label, onClick, primary = false) {
-    const b = document.createElement('button');
+    const b = el('button', primary ? 'primary' : '', label);
     b.type = 'button';
-    b.textContent = label;
-    if (primary) b.className = 'primary';
     b.addEventListener('click', (ev) => {
         ev.stopPropagation();
         onClick();
@@ -98,8 +117,7 @@ function button(label, onClick, primary = false) {
 }
 
 function countdown(expiresAt, prefix) {
-    const span = document.createElement('span');
-    span.className = 'state';
+    const span = el('span', 'state');
     span.dataset.expires = expiresAt;
     span.dataset.prefix = prefix;
     span.textContent = `${prefix} ${left(expiresAt)}`;
@@ -122,6 +140,7 @@ async function run(action, okText) {
 async function showLoggedIn(user) {
     state.user = user;
     $('login-view').hidden = true;
+    $('search').hidden = false;
     $('book-view').hidden = false;
     $('who').hidden = false;
     $('user-name').textContent = user;
@@ -135,14 +154,14 @@ async function showLoggedIn(user) {
         g.append(...list.map((r) => new Option(r.name, r.id)));
         return g;
     };
+    const keep = $('resource').value;
     $('resource').replaceChildren(group('Rooms', rooms), group('Equipment', equipment));
+    if (keep) $('resource').value = keep;
     const form = $('bundle-form');
     form.room.replaceChildren(...rooms.map((r) => new Option(r.name, r.id)));
     form.equipment.replaceChildren(...equipment.map((r) => new Option(r.name, r.id)));
     form.hour.replaceChildren(...Array.from({ length: 13 }, (_, i) => new Option(`${String(8 + i).padStart(2, '0')}:00`, 8 + i)));
-    // valueAsDate would use the UTC date, which is still "yesterday" just after midnight in Europe.
-    const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const today = isoDay(new Date());
     if (!$('date').value) $('date').value = today;
     if (!form.date.value) form.date.value = today;
 
@@ -155,6 +174,7 @@ function showLoggedOut() {
     state.offers.clear();
     if (state.ws) state.ws.close();
     $('login-view').hidden = false;
+    $('search').hidden = true;
     $('book-view').hidden = true;
     $('who').hidden = true;
 }
@@ -162,6 +182,7 @@ function showLoggedOut() {
 async function refresh() {
     const resource = $('resource').value;
     const date = $('date').value;
+    renderDays();
     if (!state.user || !resource || !date) return;
     try {
         const [day, quota] = await Promise.all([
@@ -173,7 +194,7 @@ async function refresh() {
             if (s.offer_id) state.offers.set(s.offer_id, { resource_id: resource, slot_start: s.start, expires_at: s.expires_at });
         }
         renderQuota(quota);
-        renderSlots(resource);
+        renderSlots(resource, date);
         renderOffers();
     } catch (e) {
         if (e.status === 401) showLoggedOut();
@@ -188,62 +209,108 @@ function refreshSoon() {
 }
 
 function renderQuota(q) {
-    $('quota-text').textContent = `${q.used_hours}/${q.limit_hours} h`;
+    $('quota-text').textContent = `${q.used_hours} of ${q.limit_hours} h`;
     $('quota-fill').style.width = `${Math.min(100, (100 * q.used_hours) / q.limit_hours)}%`;
+    $('quota-fill').classList.toggle('full', q.used_hours >= q.limit_hours);
 }
 
-function renderSlots(resource) {
-    $('slots').replaceChildren(...state.slots.map((s) => renderSlot(resource, s)));
+/** The strip of the next days, like a fare calendar. */
+function renderDays() {
+    const selected = $('date').value;
+    const start = new Date();
+    start.setHours(12, 0, 0, 0);
+    const buttons = [];
+    for (let i = 0; i < DAYS_SHOWN; i++) {
+        const d = new Date(start.getTime() + i * 24 * HOUR);
+        const iso = isoDay(d);
+        const b = el('button');
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(iso === selected));
+        b.append(el('small', '', i === 0 ? 'Today' : d.toLocaleDateString(LOCALE, { weekday: 'short' })),
+            el('strong', '', String(d.getDate())),
+            el('small', '', d.toLocaleDateString(LOCALE, { month: 'short' })));
+        b.addEventListener('click', () => {
+            $('date').value = iso;
+            refresh();
+        });
+        buttons.push(b);
+    }
+    $('days').replaceChildren(...buttons);
+}
+
+function renderSlots(resource, date) {
+    const now = Date.now();
+    const free = state.slots.filter((s) => s.state === 'free' && s.start + HOUR > now).length;
+    const mine = state.slots.filter((s) => s.state === 'mine').length;
+    $('results-title').textContent = resourceName(resource);
+    $('results-sub').textContent = `${longDay(date)} · ${free} of ${state.slots.length} hours free`
+        + (mine ? ` · ${mine} yours` : '');
+    if (state.slots.length === 0) {
+        $('slots').replaceChildren(el('div', 'empty', 'No bookable hours on this day.'));
+        return;
+    }
+    // Hours that already ended (and are not yours) fold into one line, like departed flights.
+    const over = (s) => s.state !== 'mine' && s.start + HOUR <= now;
+    const past = state.slots.filter(over);
+    const rows = state.slots.filter((s) => !over(s)).map((s) => renderSlot(resource, s));
+    if (past.length) {
+        const last = past[past.length - 1].start + HOUR;
+        rows.unshift(el('p', 'past-note', past.length === state.slots.length
+            ? 'Every hour of this day has ended.'
+            : `${hour(past[0].start)} – ${hour(last)} has already ended.`));
+    }
+    $('slots').replaceChildren(...rows);
+}
+
+function route(s) {
+    const r = el('div', 'route');
+    r.append(el('span', 't', hour(s.start)), el('span', 'line'), el('span', 't', hour(s.start + HOUR)));
+    return r;
 }
 
 function renderSlot(resource, s) {
-    const div = document.createElement('div');
-    const time = document.createElement('span');
-    time.className = 'time';
-    time.textContent = `${hour(s.start)} – ${hour(s.start + 3600000)}`;
-    const label = document.createElement('span');
-    label.className = 'state';
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    div.append(time);
+    const div = el('div', 'slot');
+    const info = el('div', 'info');
+    const actions = el('div', 'actions');
+    div.append(route(s), info, actions);
 
     if (s.state === 'free') {
-        div.className = 'slot free';
-        label.textContent = 'free · click to hold';
-        div.addEventListener('click', () => run(async () => {
+        div.classList.add('free');
+        info.append(el('span', 'chip', 'Free'), el('span', 'state', 'Hold it for 5 minutes, then confirm'));
+        const hold = () => run(async () => {
             const h = await api('POST', '/holds', { resourceId: resource, slotStart: s.start });
             log(`Held ${resourceName(resource)} at ${hour(s.start)}. Confirm within ${left(h.expires_at)}.`);
-        }));
-        div.append(label);
+        });
+        actions.append(button('Hold', hold, true));
+        div.addEventListener('click', hold);
     } else if (s.state !== 'mine') {
-        div.className = `slot ${s.state}`;
-        label.textContent = `${s.state} · click to join the waitlist`;
-        div.addEventListener('click', () => run(async () => {
+        div.classList.add(s.state);
+        info.append(el('span', 'chip', s.state === 'held' ? 'On hold' : 'Booked'),
+            el('span', 'state', 'You can wait for it to free up'));
+        const join = () => run(async () => {
             const w = await api('POST', '/waitlist', { resourceId: resource, slotStart: s.start });
             log(`You are number ${w.position} on the waitlist for ${hour(s.start)}. We will notify you here.`);
-        }));
-        div.append(label);
+        });
+        actions.append(button('Join waitlist', join));
+        div.addEventListener('click', join);
     } else if (s.hold_id) {
-        div.className = 'slot mine';
-        div.append(s.expires_at ? countdown(s.expires_at, 'held by you ·') : Object.assign(label, { textContent: 'held by you' }));
+        div.classList.add('mine');
+        info.append(el('span', 'chip', 'Held by you'),
+            s.expires_at ? countdown(s.expires_at, 'Confirm within') : el('span', 'state', 'Confirm to book it'));
         actions.append(
-            button('Confirm', () => run(() => api('POST', `/holds/${s.hold_id}/confirm`), 'Booked.'), true),
-            button('Release', () => run(() => api('DELETE', `/holds/${s.hold_id}`), 'Hold released.')));
-        div.append(actions);
+            button('Release', () => run(() => api('DELETE', `/holds/${s.hold_id}`), 'Hold released.')),
+            button('Confirm', () => run(() => api('POST', `/holds/${s.hold_id}/confirm`), 'Booked.'), true));
     } else if (s.booking_id) {
-        div.className = 'slot mine';
-        label.textContent = 'booked by you';
+        div.classList.add('mine');
+        info.append(el('span', 'chip', 'Booked by you'),
+            el('span', 'state', 'Check in from 15 min before to 15 min after the start'));
         actions.append(
-            button('Check in', () => run(() => api('POST', `/bookings/${s.booking_id}/check-in`), 'Checked in.')),
-            button('Cancel', () => run(() => api('POST', `/bookings/${s.booking_id}/cancel`), 'Booking cancelled.')));
-        div.append(label, actions);
+            button('Cancel', () => run(() => api('POST', `/bookings/${s.booking_id}/cancel`), 'Booking cancelled.')),
+            button('Check in', () => run(() => api('POST', `/bookings/${s.booking_id}/check-in`), 'Checked in.'), true));
     } else if (s.offer_id) {
-        div.className = 'slot offer';
-        div.append(countdown(s.expires_at, 'offered to you ·'));
-        actions.append(
-            button('Accept', () => acceptOffer(s.offer_id), true),
-            button('Decline', () => declineOffer(s.offer_id)));
-        div.append(actions);
+        div.classList.add('offer');
+        info.append(el('span', 'chip', 'Offered to you'), countdown(s.expires_at, 'Accept within'));
+        actions.append(button('Decline', () => declineOffer(s.offer_id)), button('Accept', () => acceptOffer(s.offer_id), true));
     }
     return div;
 }
@@ -254,15 +321,15 @@ function renderOffers() {
         if (o.expires_at && o.expires_at < now) state.offers.delete(id);
     }
     $('offers').replaceChildren(...[...state.offers.entries()].map(([id, o]) => {
-        const div = document.createElement('div');
-        div.className = 'offer';
-        const text = document.createElement('span');
-        text.textContent = `A slot opened up for you: ${resourceName(o.resource_id)}, ${dayLabel(o.slot_start)} ${hour(o.slot_start)}. `;
-        text.append(countdown(o.expires_at, 'Accept within'));
-        const actions = document.createElement('span');
-        actions.append(button('Accept', () => acceptOffer(id), true), button('Decline', () => declineOffer(id)));
-        div.append(text, actions);
-        return div;
+        const card = el('div', 'offer-card');
+        const text = el('div');
+        text.append(el('strong', '', `A slot opened up: ${resourceName(o.resource_id)}`),
+            el('span', '', `${dayLabel(o.slot_start)}, ${hour(o.slot_start)} – ${hour(o.slot_start + HOUR)} · `),
+            countdown(o.expires_at, 'accept within'));
+        const actions = el('div', 'actions');
+        actions.append(button('Decline', () => declineOffer(id)), button('Accept', () => acceptOffer(id), true));
+        card.append(el('span', 'badge', '!'), text, actions);
+        return card;
     }));
 }
 
@@ -345,8 +412,8 @@ function onEvent(e) {
 
 // Countdowns tick every second; ping keeps idle proxies from closing the socket.
 setInterval(() => {
-    for (const el of document.querySelectorAll('[data-expires]')) {
-        el.textContent = `${el.dataset.prefix} ${left(Number(el.dataset.expires))}`;
+    for (const c of document.querySelectorAll('[data-expires]')) {
+        c.textContent = `${c.dataset.prefix} ${left(Number(c.dataset.expires))}`;
     }
 }, 1000);
 setInterval(() => {
@@ -355,15 +422,25 @@ setInterval(() => {
 
 // ------------------------------------------------------------------ forms
 
+function selectTab(bundle) {
+    $('tab-single').setAttribute('aria-selected', String(!bundle));
+    $('tab-bundle').setAttribute('aria-selected', String(bundle));
+    $('panel-single').hidden = bundle;
+    $('bundle-form').hidden = !bundle;
+}
+$('tab-single').addEventListener('click', () => selectTab(false));
+$('tab-bundle').addEventListener('click', () => selectTab(true));
+
 $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const form = new FormData(ev.target);
+    $('login-error').textContent = '';
     try {
         const r = await api('POST', '/auth/login', { username: form.get('username'), password: form.get('password') });
         ev.target.reset();
         await showLoggedIn(r.user);
     } catch (e) {
-        log(e.message, true);
+        $('login-error').textContent = e.status === 401 ? MESSAGES.bad_credentials : e.message;
     }
 });
 
@@ -375,7 +452,7 @@ $('bundle-form').addEventListener('submit', (ev) => {
         await api('POST', '/bookings/bundle', {
             items: [{ resourceId: f.room.value, slotStart: start }, { resourceId: f.equipment.value, slotStart: start }],
         });
-        log(`Booked ${resourceName(f.room.value)} and ${resourceName(f.equipment.value)} at ${hour(start)}.`);
+        log(`Booked ${resourceName(f.room.value)} and ${resourceName(f.equipment.value)} on ${dayLabel(start)} at ${hour(start)}.`);
     });
 });
 

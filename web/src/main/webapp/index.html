@@ -4,60 +4,98 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>FairSlot</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-    <h1>FairSlot</h1>
-    <div id="who" hidden>
-        <span id="live" class="live off" title="Live updates">live</span>
-        <span id="user-name"></span>
-        <span class="quota" title="Hours booked this week">
-            <span class="quota-bar"><span id="quota-fill"></span></span>
-            <span id="quota-text"></span>
-        </span>
-        <button id="logout" type="button">Log out</button>
+<header class="band top">
+    <div class="bar">
+        <a class="brand" href="./" aria-label="FairSlot home">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="7" width="26" height="18" rx="4" class="tk"/><path d="M21 7v18" class="perf"/><path d="M8 19.5l4.2-1.1 3.6-6.4 1.6-.4-1.6 5.6 4-1-0.4 1.6-11 2.9z" class="pl"/></svg>
+            FairSlot
+        </a>
+        <div id="who" hidden>
+            <span id="live" class="live off" title="Live updates"><i></i><b>live</b></span>
+            <span class="quota" title="Hours booked this week">
+                <span class="quota-label">This week <strong id="quota-text"></strong></span>
+                <span class="quota-bar"><span id="quota-fill"></span></span>
+            </span>
+            <span id="user-name" class="avatar-name"></span>
+            <button id="logout" type="button" class="ghost">Log out</button>
+        </div>
     </div>
-</header>
 
-<main>
-    <section id="login-view" hidden>
-        <h2>Log in</h2>
-        <form id="login-form">
-            <label>Username <input name="username" autocomplete="username" required></label>
-            <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-            <button type="submit" class="primary">Log in</button>
+    <section id="login-view" class="login" hidden>
+        <div class="login-copy">
+            <h1>Book study rooms and equipment, fairly.</h1>
+            <p>One slot, one person. Holds last 5 minutes, freed slots go down the waitlist, and nobody books more than their weekly hours.</p>
+        </div>
+        <form id="login-form" class="pass">
+            <div class="pass-main">
+                <h2>Check in</h2>
+                <label for="login-username">Username <input id="login-username" name="username" autocomplete="username" required></label>
+                <label for="login-password">Password <input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
+                <p id="login-error" class="form-error" role="alert"></p>
+                <button type="submit" class="primary wide">Log in</button>
+            </div>
+            <div class="pass-stub" aria-hidden="true">
+                <span>Gate</span><strong>FS</strong>
+                <span>Seat</span><strong>1A</strong>
+            </div>
         </form>
     </section>
 
-    <section id="book-view" hidden>
-        <div id="offers" aria-live="polite"></div>
-
-        <div class="controls">
-            <label>Resource <select id="resource"></select></label>
-            <label>Date <input id="date" type="date"></label>
+    <section id="search" class="search" hidden>
+        <div class="tabs" role="tablist">
+            <button type="button" role="tab" id="tab-single" aria-selected="true" aria-controls="panel-single">One resource</button>
+            <button type="button" role="tab" id="tab-bundle" aria-selected="false" aria-controls="panel-bundle">Room + equipment</button>
         </div>
-        <p class="legend">
-            <span class="dot free"></span>free
-            <span class="dot taken"></span>taken (click to join the waitlist)
-            <span class="dot mine"></span>yours
-        </p>
-        <div id="slots" class="slots"></div>
-
-        <details id="bundle">
-            <summary>Group booking: a room and equipment together</summary>
-            <p class="hint">Both are booked, or neither is.</p>
-            <form id="bundle-form">
-                <label>Room <select name="room"></select></label>
-                <label>Equipment <select name="equipment"></select></label>
-                <label>Date <input name="date" type="date" required></label>
-                <label>Hour <select name="hour"></select></label>
-                <button type="submit" class="primary">Book both</button>
-            </form>
-        </details>
+        <div id="panel-single" class="panel" role="tabpanel">
+            <div class="fields">
+                <label for="resource" class="field grow">What <select id="resource"></select></label>
+                <label for="date" class="field">When <input id="date" type="date"></label>
+            </div>
+            <div id="days" class="days" aria-label="Pick a day"></div>
+        </div>
+        <form id="bundle-form" class="panel" role="tabpanel" hidden>
+            <div class="fields">
+                <label for="bundle-room" class="field grow">Room <select id="bundle-room" name="room"></select></label>
+                <label for="bundle-equipment" class="field grow">Equipment <select id="bundle-equipment" name="equipment"></select></label>
+                <label for="bundle-date" class="field">Date <input id="bundle-date" name="date" type="date" required></label>
+                <label for="bundle-hour" class="field">Hour <select id="bundle-hour" name="hour"></select></label>
+                <button type="submit" class="primary go">Book both</button>
+            </div>
+            <p class="hint">Both are booked together, or neither is. The hour counts once per resource on your quota.</p>
+        </form>
     </section>
+</header>
 
-    <ul id="log" aria-live="polite"></ul>
+<main id="book-view" class="band" hidden>
+    <div id="offers" aria-live="polite"></div>
+
+    <div class="layout">
+        <section class="results">
+            <div class="results-head">
+                <div>
+                    <h2 id="results-title">Available slots</h2>
+                    <p id="results-sub" class="sub"></p>
+                </div>
+                <p class="legend">
+                    <span><i class="dot free"></i>Free</span>
+                    <span><i class="dot taken"></i>Taken · join waitlist</span>
+                    <span><i class="dot mine"></i>Yours</span>
+                </p>
+            </div>
+            <div id="slots" class="slots"></div>
+        </section>
+
+        <aside class="side">
+            <h2>Updates</h2>
+            <ul id="log" aria-live="polite"></ul>
+            <p id="log-empty" class="sub">Holds, offers and check-in reminders appear here as they happen.</p>
+        </aside>
+    </div>
 </main>
 
 <script src="app.js"></script>
