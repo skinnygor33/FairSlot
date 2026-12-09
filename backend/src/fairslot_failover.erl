@@ -1,12 +1,4 @@
-%% Takeover trigger: when a back-end node goes down, this node promotes the backups it holds
-%% for that node's partitions, bumps the epoch and spreads the new map (which makes every node
-%% push `partition_moved` to the web tier).
-%%
-%% Deliberately minimal, so the week 3 gate can be tested on the back-end side: it reacts to
-%% Erlang's own `nodedown` and checks a simple majority of the configured nodes before taking
-%% over. Ahmad's failure detector, majority rule, election and backup reassignment replace the
-%% trigger; the takeover itself stays fairslot_partition:promote/2 + fairslot_map:broadcast/1
-%% (see take_over/1). It does not move the coordinator.
+%% Failure detector, coordinator election, and primary-backup takeover.
 -module(fairslot_failover).
 -behaviour(gen_server).
 
@@ -16,7 +8,8 @@
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
-%% Promotes this node's backups of DeadNode's partitions. Returns the partitions taken over.
+%% Promotes this node's backups of DeadNode's partitions and elects a new
+%% coordinator if DeadNode was the coordinator.
 take_over(DeadNode) ->
     gen_server:call(?MODULE, {take_over, DeadNode}).
 
@@ -44,10 +37,6 @@ handle_info({nodedown, Node}, S) ->
                 false ->
                     logger:warning("fairslot: ~p down but no majority (~p of ~p up): not taking over",
                                    [Node, length(Up), length(Cluster)])
-            end,
-            case maps:get(coordinator, Map) of
-                Node -> logger:warning("fairslot: coordinator ~p is down; waiting for a new coordinator", [Node]);
-                _ -> ok
             end
     end,
     {noreply, S};
@@ -55,15 +44,49 @@ handle_info(_Other, S) ->
     {noreply, S}.
 
 do_take_over(Dead) ->
-    Map = #{partitions := Parts, epoch := E} = fairslot_map:get(),
+    Map = #{partitions := Parts, epoch := E, nodes := Cluster} = fairslot_map:get(),
+    Up = lists:sort([N || N <- Cluster, N =/= Dead,
+                          (N =:= node() orelse lists:member(N, nodes()))]),
     Mine = [P || {P, #{primary := Pr, backup := B}} <- maps:to_list(Parts), Pr =:= Dead, B =:= node()],
-    case Mine of
-        [] ->
+    OldCoord = maps:get(coordinator, Map),
+    NewCoord = case OldCoord =:= Dead andalso Up =/= [] of
+        true -> hd(Up);
+        false -> OldCoord
+    end,
+    NeedCoordStart = (OldCoord =:= Dead) andalso (NewCoord =:= node()),
+    case Mine =:= [] andalso not NeedCoordStart of
+        true ->
             [];
-        _ ->
+        false ->
             NewEpoch = E + 1,
             [ok = fairslot_partition:promote(P, NewEpoch) || P <- Mine],
-            NewParts = lists:foldl(fun(P, Acc) -> Acc#{P := #{primary => node(), backup => none}} end, Parts, Mine),
-            ok = fairslot_map:broadcast(Map#{epoch := NewEpoch, partitions := NewParts}),
+            SurvivingBackup = case [N || N <- Up, N =/= node()] of
+                [BNode | _] -> BNode;
+                [] -> none
+            end,
+            NewParts = lists:foldl(
+                fun(P, Acc) -> Acc#{P := #{primary => node(), backup => SurvivingBackup}} end,
+                Parts, Mine),
+            case NeedCoordStart of
+                true ->
+                    ensure_coordinator_started(NewEpoch),
+                    logger:info("fairslot: elected ~p as new coordinator at epoch ~p", [node(), NewEpoch]);
+                false ->
+                    ok
+            end,
+            ok = fairslot_map:broadcast(Map#{
+                epoch := NewEpoch,
+                partitions := NewParts,
+                coordinator := NewCoord
+            }),
             Mine
     end.
+
+ensure_coordinator_started(Epoch) ->
+    LogSpec = #{id => fairslot_decision_log, start => {fairslot_decision_log, start_link, []}},
+    CoordSpec = #{id => fairslot_coordinator,
+                  start => {fairslot_coordinator, start_link,
+                            [#{router => fun fairslot_sup:router/1, epoch => Epoch}]}},
+    _ = supervisor:start_child(fairslot_sup, LogSpec),
+    _ = supervisor:start_child(fairslot_sup, CoordSpec),
+    ok.
