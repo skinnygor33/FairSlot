@@ -24,6 +24,9 @@
                     quota_timeout => 3000,         % wait for the quota shard on hold / accept
                     prepare_timeout => 4000,       % gateway waits for local partitions (coordinator: 5 s)
                     refund_retry_ms => 2000,
+                    history_flush_ms => 1000,      % send queued booking history to the web tier
+                    history_retry_ms => 5000,      % resend history not acked by then
+                    history_batch => 200,          % records per message
                     web_nodes => [],               % extra nodes to push events to (also learned)
                     start_coordinator => true}).
 

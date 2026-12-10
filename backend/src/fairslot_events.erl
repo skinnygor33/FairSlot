@@ -6,7 +6,7 @@
 %% Delivery is best effort: browsers re-fetch availability when they reconnect.
 -module(fairslot_events).
 
--export([init/0, learn/1, push/2, web_nodes/0]).
+-export([init/0, learn/1, push/2, web_nodes/0, send_to_web/2]).
 
 -define(TAB, fairslot_web_nodes).
 
@@ -25,13 +25,17 @@ web_nodes() ->
     lists:usort(fairslot_config:get(web_nodes) ++ Learned ++ nodes(hidden)).
 
 push(Type, Data) ->
-    Msg = {fs_event, Type, Data},
+    send_to_web(events, {fs_event, Type, Data}).
+
+%% Sends Msg to the mailbox registered as Name on every web node. Returns how many nodes.
+send_to_web(Name, Msg) ->
+    Nodes = web_nodes(),
     lists:foreach(fun(N) when N =:= node() ->
-                          case whereis(events) of
+                          case whereis(Name) of
                               undefined -> ok;
                               Pid -> Pid ! Msg
                           end;
                      (N) ->
-                          erlang:send({events, N}, Msg, [noconnect])
-                  end, web_nodes()),
-    ok.
+                          erlang:send({Name, N}, Msg, [noconnect])
+                  end, Nodes),
+    length(Nodes).

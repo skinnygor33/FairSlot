@@ -51,6 +51,6 @@ The web tier talks to this back-end only through the messages in
 
 | Module | What |
 |---|---|
-| `fairslot_backend_tests` | One node: every policy, contention, quota under concurrency, duplicates, bundles through the real coordinator, the 2PC participant |
-| `fairslot_cluster_dist_tests` | Three nodes: routing, forwarding, cross-node bundle, replication, kill a primary (booking, request ID, timers, waitlist and quota survive), participant crash mid-bundle |
+| `fairslot_backend_tests` | One node: every policy, contention, quota under concurrency, duplicates, bundles through the real coordinator, the 2PC participant, booking history to the web tier |
+| `fairslot_cluster_dist_tests` | Three nodes: routing, forwarding, cross-node bundle, replication, kill a primary (booking, request ID, timers, waitlist, quota and queued history survive), participant crash mid-bundle |
 | `fairslot_coordinator_tests`, `fairslot_coordinator_dist_tests` | Roger's coordinator against `test/fake_participant.erl` |

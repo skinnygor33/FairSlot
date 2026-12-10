@@ -9,6 +9,7 @@ import it.unipi.dsmt.fairslot.web.catalog.ResourceCatalog;
 import it.unipi.dsmt.fairslot.web.catalog.SqlResourceCatalog;
 import it.unipi.dsmt.fairslot.web.db.Database;
 import it.unipi.dsmt.fairslot.web.db.DemoUsers;
+import it.unipi.dsmt.fairslot.web.db.HistoryDao;
 import it.unipi.dsmt.fairslot.web.db.UserDao;
 import it.unipi.dsmt.fairslot.web.ws.NotificationHub;
 import jakarta.servlet.ServletContextEvent;
@@ -61,10 +62,14 @@ public class AppBootstrap implements ServletContextListener {
         ResourceCatalog catalog = new SqlResourceCatalog(db);
         Authenticator authenticator = new SqlAuthenticator(users);
         BookingBackend backend = createBackend(catalog);
+        HistoryDao history = new HistoryDao(db);
+        if (backend instanceof JInterfaceBackend erlang) {
+            erlang.setHistoryWriter(history::record);   // the Erlang back-end sends booking history
+        }
         NotificationHub hub = new NotificationHub();
         backend.addEventListener(hub);
         event.getServletContext().setAttribute(AppContext.ATTRIBUTE,
-                new AppContext(backend, catalog, authenticator, hub, zone));
+                new AppContext(backend, catalog, authenticator, hub, zone, history));
         LOG.info(() -> "FairSlot web tier started with backend " + backend.getClass().getSimpleName()
                 + " and " + catalog.all().size() + " resources");
     }

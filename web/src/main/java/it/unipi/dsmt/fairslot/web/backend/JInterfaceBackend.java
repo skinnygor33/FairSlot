@@ -4,6 +4,7 @@ import com.ericsson.otp.erlang.OtpErlangAtom;
 import com.ericsson.otp.erlang.OtpErlangBinary;
 import com.ericsson.otp.erlang.OtpErlangDecodeException;
 import com.ericsson.otp.erlang.OtpErlangExit;
+import com.ericsson.otp.erlang.OtpErlangList;
 import com.ericsson.otp.erlang.OtpErlangLong;
 import com.ericsson.otp.erlang.OtpErlangMap;
 import com.ericsson.otp.erlang.OtpErlangObject;
@@ -14,6 +15,7 @@ import com.ericsson.otp.erlang.OtpNode;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,11 +36,24 @@ import java.util.logging.Logger;
  * with the same request ID; the back-end's duplicate detection makes that safe. When a
  * {@code partition_moved} event arrives, requests waiting on the old owner are resent to the
  * new one at once, so a failover costs the user the detection time, not an extra timeout.
+ *
+ * <p>Booking history (async history to SQL): the back-end sends
+ * {@code {fs_history, From, [Record]}} to the mailbox {@code history}; once the
+ * {@link HistoryWriter} has stored the batch, this node answers {@code {fs_history_ack, [Key]}}
+ * to {@code From}. A batch that fails to store is not acked and the back-end resends it.
  */
 public class JInterfaceBackend implements BookingBackend {
 
     static final String GATEWAY = "fairslot_gateway";
     static final String EVENTS_MAILBOX = "events";
+    static final String HISTORY_MAILBOX = "history";
+
+    /** Stores a batch of booking history records; throws to leave them unacked. */
+    @FunctionalInterface
+    public interface HistoryWriter {
+        void write(List<Map<String, Object>> records) throws Exception;
+    }
+
     private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority", BackendException.UNAVAILABLE);
     private static final Logger LOG = Logger.getLogger(JInterfaceBackend.class.getName());
     /** Wakes a waiting request whose node lost its partition; also returned by {@link #request}. */
@@ -50,6 +65,8 @@ public class JInterfaceBackend implements BookingBackend {
     private final long timeoutMs;
     private final OtpMbox eventsMbox;
     private final Thread eventsThread;
+    private final OtpMbox historyMbox;
+    private volatile HistoryWriter historyWriter;
     private final List<EventListener> listeners = new CopyOnWriteArrayList<>();
     /** Mailbox of each request waiting for a reply -> the node it was sent to. */
     private final Map<OtpErlangPid, String> inFlight = new ConcurrentHashMap<>();
@@ -74,6 +91,10 @@ public class JInterfaceBackend implements BookingBackend {
         this.eventsThread = new Thread(this::receiveEvents, "fairslot-erlang-events");
         this.eventsThread.setDaemon(true);
         this.eventsThread.start();
+        this.historyMbox = node.createMbox(HISTORY_MAILBOX);
+        Thread historyThread = new Thread(this::receiveHistory, "fairslot-erlang-history");
+        historyThread.setDaemon(true);
+        historyThread.start();
         LOG.info(() -> "JInterface node " + node.node() + " started; back-end nodes " + this.erlangNodes);
     }
 
@@ -85,6 +106,11 @@ public class JInterfaceBackend implements BookingBackend {
     /** The underlying JInterface node (tests and diagnostics). */
     OtpNode otpNode() {
         return node;
+    }
+
+    /** Where booking history from the back-end is stored. Until set, history is not acked. */
+    public void setHistoryWriter(HistoryWriter writer) {
+        this.historyWriter = writer;
     }
 
     @Override
@@ -286,6 +312,48 @@ public class JInterfaceBackend implements BookingBackend {
         }
     }
 
+    /** Stores {@code {fs_history, From, [Record]}} batches and acks them, until closed. */
+    private void receiveHistory() {
+        while (!closed) {
+            try {
+                OtpErlangObject in = historyMbox.receive();
+                if (!(in instanceof OtpErlangTuple) || ((OtpErlangTuple) in).arity() != 3
+                        || !new OtpErlangAtom("fs_history").equals(((OtpErlangTuple) in).elementAt(0))
+                        || !(((OtpErlangTuple) in).elementAt(1) instanceof OtpErlangPid)
+                        || !(((OtpErlangTuple) in).elementAt(2) instanceof OtpErlangList)) {
+                    LOG.warning(() -> "Ignoring unexpected history message " + in);
+                    continue;
+                }
+                OtpErlangTuple t = (OtpErlangTuple) in;
+                HistoryWriter writer = historyWriter;
+                if (writer == null) {
+                    continue;   // not ready: the back-end resends
+                }
+                List<OtpErlangObject> keys = new ArrayList<>();
+                List<Map<String, Object>> records = new ArrayList<>();
+                for (OtpErlangObject r : ((OtpErlangList) t.elementAt(2)).elements()) {
+                    OtpErlangMap m = (OtpErlangMap) r;
+                    keys.add(m.get(new OtpErlangAtom("key")));
+                    records.add(ErlangCodec.decodeMap(m));
+                }
+                try {
+                    writer.write(records);
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Cannot store " + records.size() + " history records; the back-end will resend", e);
+                    continue;
+                }
+                historyMbox.send((OtpErlangPid) t.elementAt(1), new OtpErlangTuple(new OtpErlangObject[] {
+                        new OtpErlangAtom("fs_history_ack"), new OtpErlangList(keys.toArray(new OtpErlangObject[0]))}));
+            } catch (OtpErlangExit | OtpErlangDecodeException e) {
+                if (!closed) {
+                    LOG.log(Level.WARNING, "History mailbox error", e);
+                }
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "Bad history message", e);
+            }
+        }
+    }
+
     /**
      * Failover (contract §5, {@code #{epoch, partition, node}}): applies the move to the map
      * and wakes the requests waiting on the old owner, so they are resent to the new one at
@@ -330,6 +398,7 @@ public class JInterfaceBackend implements BookingBackend {
     public void close() {
         closed = true;
         eventsMbox.close();
+        historyMbox.close();
         node.close();
     }
 }

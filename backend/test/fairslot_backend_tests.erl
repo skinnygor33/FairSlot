@@ -10,7 +10,7 @@
 -define(PROJ, <<"equip:proj-01">>).
 -define(HOUR, 3600000).
 
--define(ENV, #{hold_ms => 400, hold_warn_ms => 200, offer_ms => 400, checkin_window_ms => 400,
+-define(ENV, #{history_flush_ms => 100, history_retry_ms => 300, hold_ms => 400, hold_warn_ms => 200, offer_ms => 400, checkin_window_ms => 400,
                quota_hours => 3, query_after_ms => 1500, refund_retry_ms => 200}).
 
 backend_test_() ->
@@ -34,7 +34,9 @@ backend_test_() ->
       {"bundle over quota aborts", fun bundle_quota/0},
       {"2PC participant: prepared hold waits, commit is idempotent", fun participant_commit/0},
       {"2PC participant: undecided prepare asks the coordinator", fun participant_query/0},
-      {"routing errors and the partition map", fun routing/0}]}.
+      {"routing errors and the partition map", fun routing/0},
+      {"booking history reaches the web tier: every status, resent until acked", fun history/0},
+      {"booking history of a bundle and a no-show", fun history_bundle_no_show/0}]}.
 
 me() -> node().
 
@@ -273,6 +275,47 @@ routing() ->
     ?assertMatch(#{epoch := 1, coordinator := _, partitions := #{<<"rooms-B1">> := _, <<"equip-pool">> := _},
                    resources := #{?ROOM := <<"rooms-B1">>, ?PROJ := <<"equip-pool">>}}, Map),
     ?assert(lists:all(fun(N) -> N =:= node() end, maps:values(maps:get(partitions, Map)))).
+
+history() ->
+    fairslot_test_util:start_history_sink(1),          % the first batch is lost: no ack
+    try
+        {ok, #{hold_id := H}} = req(me(), <<"alice">>, {hold, ?ROOM, slot(1, 9)}),
+        {ok, #{booking_id := B}} = req(me(), <<"alice">>, {confirm, H}),
+        {ok, #{}} = req(me(), <<"alice">>, {cancel, B}),
+        {ok, #{hold_id := H2}} = req(me(), <<"bob">>, {hold, ?ROOM2, fairslot_test_util:current_hour()}),
+        {ok, #{booking_id := B2}} = req(me(), <<"bob">>, {confirm, H2}),
+        {ok, #{}} = req(me(), <<"bob">>, {check_in, B2}),
+        wait(fun() -> fairslot_test_util:history() =:=
+                          lists:sort([{B, booked}, {B, cancelled}, {B2, booked}, {B2, checked_in}]) end),
+        %% the full record, as the web tier gets it
+        [R] = [R || {written, R = #{booking_id := Id, status := checked_in}} <- ets:tab2list(fairslot_test_history), Id =:= B2],
+        ?assertMatch(#{user := <<"bob">>, resource_id := ?ROOM2, slot_start := _, at := _, key := {B2, checked_in}}, R),
+        %% acked records leave the outbox (replicated table)
+        wait(fun() -> outbox(<<"rooms-B1">>) =:= #{} andalso outbox(<<"rooms-B2">>) =:= #{} end),
+        %% holds that never became bookings leave no history
+        {ok, _} = req(me(), <<"carol">>, {hold, ?PROJ, slot(1, 9)}),
+        timer:sleep(300),
+        ?assertEqual(#{}, outbox(<<"equip-pool">>))
+    after
+        fairslot_test_util:stop_history_sink()
+    end.
+
+history_bundle_no_show() ->
+    fairslot_test_util:start_history_sink(0),
+    try
+        {ok, #{booking_ids := [B1, B2]}} =
+            req(me(), <<"alice">>, {book_bundle, [{?ROOM, slot(1, 10)}, {?PROJ, slot(1, 10)}]}),
+        {ok, #{hold_id := H}} = req(me(), <<"dave">>, {hold, ?ROOM2, fairslot_test_util:current_hour()}),
+        {ok, #{booking_id := B3}} = req(me(), <<"dave">>, {confirm, H}),
+        wait(fun() -> lists:member({B3, no_show}, fairslot_test_util:history()) end),
+        ?assert(lists:member({B1, booked}, fairslot_test_util:history())),
+        ?assert(lists:member({B2, booked}, fairslot_test_util:history()))
+    after
+        fairslot_test_util:stop_history_sink()
+    end.
+
+outbox(Part) ->
+    maps:get(history, maps:get(tables, fairslot_partition:info(Part)), #{}).
 
 %% ------------------------------------------------------------------ helpers
 

@@ -20,6 +20,8 @@
 %%   tx      TxId => #{status := prepared | committed | aborted, user, items, at, ids}
 %%   refund  {ResvId, Token} => User       quota hours still to give back
 %%   meta    next => integer()             ID counter (replicated, so IDs stay unique after failover)
+%%   history {BookingId, Status} => Record  booking history not yet written to SQL (outbox,
+%%           replicated; the partition flushes it to the web tier, see fairslot_partition)
 -module(fairslot_resources).
 
 -export([availability/5, check_hold/5, hold/6, release/4, confirm/4, cancel/4, check_in/4,
@@ -115,7 +117,7 @@ cancel(User, BookingId, Ctx = #{now := Now}, S) ->
                             true -> refund(Key, Slot, S);
                             false -> {S, []}
                         end,
-            {S2, Fx2} = free_slot(Key, Slot, Ctx, S1),
+            {S2, Fx2} = free_slot(Key, Slot, Ctx, history(Key, Slot, cancelled, Ctx, S1)),
             {{ok, #{}}, S2, Fx1 ++ Fx2}
     end.
 
@@ -127,7 +129,9 @@ check_in(User, BookingId, Ctx = #{now := Now}, S) ->
         {{_, Start}, _} when Now < Start - Window -> {{error, too_early}, S, []};
         {_Key, #{checkin_by := By}} when Now > By -> {{error, too_late}, S, []};
         {_Key, #{checked_in := true}} -> {{ok, #{}}, S, []};
-        {Key, Slot} -> {{ok, #{}}, fairslot_store:put(slot, Key, Slot#{checked_in := true}, S), []}
+        {Key, Slot} ->
+            S1 = fairslot_store:put(slot, Key, Slot#{checked_in := true}, S),
+            {{ok, #{}}, history(Key, Slot, checked_in, Ctx, S1), []}
     end.
 
 %% ------------------------------------------------------------------ waitlist and offers
@@ -290,7 +294,7 @@ fire(checkin, _Key, #{checked_in := true}, _Ctx, S) ->
     {S, []};
 fire(checkin, Key, Slot = #{user := U, id := Id}, Ctx, S) ->
     %% no-show: the hour stays counted on the quota; the slot goes to the waitlist
-    {S1, Fx} = free_slot(Key, Slot, Ctx, S),
+    {S1, Fx} = free_slot(Key, Slot, Ctx, history(Key, Slot, no_show, Ctx, S)),
     {S1, [{event, checkin_missed, #{user => U, booking_id => Id}} | Fx]}.
 
 deadline({hold_warn, _}, #{expires_at := E}, Cfg) -> E - Cfg(hold_warn_ms);
@@ -326,7 +330,16 @@ book(Key = {_R, Start}, Slot, Ctx = #{now := Now}, S0) ->
                                               checkin_by => CheckinBy, checked_in => false}),
     S2 = fairslot_store:put(slot, Key, Booked, S1),
     S3 = fairslot_store:put(ids, BookingId, Key, S2),
-    {BookingId, S3, [{timer, {checkin, BookingId}, CheckinBy + 1}]}.
+    S4 = history(Key, Booked, booked, Ctx, S3),
+    {BookingId, S4, [{timer, {checkin, BookingId}, CheckinBy + 1}]}.
+
+%% Queues a booking history record (async history to SQL, week 4). Written in the same
+%% replicated batch as the change itself, so a record is never lost in a failover; the
+%% partition sends the queue to the web tier, which writes booking_history.
+history({R, Start}, #{id := BookingId, user := User}, Status, #{now := Now}, S) ->
+    fairslot_store:put(history, {BookingId, Status},
+                       #{booking_id => BookingId, user => User, resource_id => R,
+                         slot_start => Start, status => Status, at => Now}, S).
 
 expire_hold(Key, Slot = #{user := U, id := Id}, Ctx, S) ->
     S1 = fairslot_store:put(expired, Id, hold_expired, S),

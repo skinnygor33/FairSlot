@@ -14,6 +14,15 @@
 %%   {repl, Epoch, Seq, Writes}       -> ok | {error, need_snapshot} | {error, stale_epoch}
 %%   {snapshot, Epoch, Seq, Tables}   -> ok | {error, stale_epoch}
 %%   get_snapshot                     -> {Seq, Tables}   (a restarted primary recovers from its backup)
+%%
+%% Booking history (async history to SQL): the booking rules queue a record in the replicated
+%% `history` table with every status change. The primary sends the queue every
+%% history_flush_ms to the mailbox `history` on the web node(s):
+%%   {history, WebNode} ! {fs_history, self(), [Record#{key => Key}]}
+%% and deletes the records the web tier acks, after writing them to SQL:
+%%   PartitionPid ! {fs_history_ack, [Key]}
+%% Unacked records are resent after history_retry_ms, also by a backup that took over; the
+%% web tier writes idempotently, so a record sent twice does no harm.
 -module(fairslot_partition).
 -behaviour(gen_server).
 
@@ -59,7 +68,8 @@ init(Part) ->
            backup => if Role =:= primary -> Backup; true -> none end,
            store => fairslot_store:new(),
            seq => 0,
-           timers => #{}},
+           timers => #{},
+           hist_sent => #{}},     % history key => when it was last sent (not replicated)
     S1 = case Role of
              primary -> recover_from_backup(S0);
              backup -> S0
@@ -83,6 +93,7 @@ start_serving(S = #{role := primary, mod := Mod, store := St}) ->
     S1 = lists:foldl(fun({timer, Key, At}, Acc) -> arm(Key, At, Acc) end, S, Mod:timers(ctx(S), St)),
     resend_refunds(S1),
     erlang:send_after(fairslot_config:get(refund_retry_ms), self(), retry_refunds),
+    erlang:send_after(fairslot_config:get(history_flush_ms), self(), flush_history),
     S1;
 start_serving(S) ->
     S.
@@ -196,6 +207,20 @@ handle_info(retry_refunds, S = #{role := primary}) ->
     resend_refunds(S),
     erlang:send_after(fairslot_config:get(refund_retry_ms), self(), retry_refunds),
     {noreply, S};
+
+%% ---- booking history to SQL (through the web tier)
+
+handle_info(flush_history, S = #{role := primary}) ->
+    erlang:send_after(fairslot_config:get(history_flush_ms), self(), flush_history),
+    {noreply, flush_history(S)};
+handle_info({fs_history_ack, Keys}, S = #{role := primary, store := St, hist_sent := Sent}) when is_list(Keys) ->
+    St1 = lists:foldl(fun(K, Acc) ->
+                              case fairslot_store:get(history, K, Acc) of
+                                  undefined -> Acc;
+                                  _ -> fairslot_store:del(history, K, Acc)
+                              end
+                      end, St, Keys),
+    {noreply, commit(St1, [], S#{hist_sent := maps:without(Keys, Sent)})};
 
 %% ---- timers
 
@@ -378,6 +403,23 @@ send_refund(Id, Token, User) ->
     case fairslot_map:owner(Q) of
         undefined -> ok;
         Node -> {name(Q), Node} ! {quota_release, Id, Token, self()}
+    end.
+
+%% Sends the queued history records not sent in the last history_retry_ms.
+flush_history(S = #{store := St, hist_sent := Sent}) ->
+    Now = now_ms(S),
+    Retry = fairslot_config:get(history_retry_ms),
+    Due = [{K, R} || {K, R} <- lists:sort(maps:to_list(fairslot_store:table(history, St))),
+                     Now - maps:get(K, Sent, Now - Retry) >= Retry],
+    case lists:sublist(Due, fairslot_config:get(history_batch)) of
+        [] ->
+            S;
+        Batch ->
+            Msg = {fs_history, self(), [R#{key => K} || {K, R} <- Batch]},
+            case fairslot_events:send_to_web(history, Msg) of
+                0 -> S;                                   % no web node known yet: try later
+                _ -> S#{hist_sent := maps:merge(Sent, maps:from_list([{K, Now} || {K, _} <- Batch]))}
+            end
     end.
 
 resend_refunds(#{store := St}) ->

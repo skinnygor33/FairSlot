@@ -53,7 +53,8 @@ setup() ->
     Nodes = [N || {_, N} <- Peers],
     Env = #{nodes => Nodes, web_nodes => [node()],
             hold_ms => 3000, hold_warn_ms => 1000, offer_ms => 3000, checkin_window_ms => 3000,
-            quota_hours => 10, query_after_ms => 2000, refund_retry_ms => 300},
+            quota_hours => 10, query_after_ms => 2000, refund_retry_ms => 300,
+            history_flush_ms => 200, history_retry_ms => 1000},
     [ok = erpc:call(N, fairslot_test_util, start_app, [Env]) || N <- Nodes],
     [A, B, C] = Nodes,
     #{peers => Peers, a => A, b => B, c => C, was_alive => WasAlive}.
@@ -150,7 +151,16 @@ failover(#{peers := Peers, a := A, b := B, c := C}) ->
     %% the quota shard moved too, with the hour already taken
     ?assertMatch({ok, #{used_hours := 1}}, req(B, QUser, {quota})),
     ?assertMatch({ok, _}, req(C, QUser, {hold, ?PROJ, slot(2, 16)})),
-    ?assertMatch({ok, #{used_hours := 2}}, req(C, QUser, {quota})).
+    ?assertMatch({ok, #{used_hours := 2}}, req(C, QUser, {quota})),
+
+    %% booking history queued on A before the crash (no web writer was up) was replicated:
+    %% once the web tier's history mailbox appears, B delivers it
+    fairslot_test_util:start_history_sink(0),
+    try
+        wait(fun() -> lists:member({Bk, booked}, fairslot_test_util:history()) end)
+    after
+        fairslot_test_util:stop_history_sink()
+    end.
 
 prepared_survives_crash(#{peers := Peers, a := A, c := C}) ->
     T = slot(2, 17),

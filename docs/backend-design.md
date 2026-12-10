@@ -1,6 +1,7 @@
 # Erlang back-end: design notes (Macarena, weeks 1–3)
 
-> **Status: v0.1, 3 Dec 2026.** Describes branch `macarena`. For review by Roger and Ahmad.
+> **Status: v0.2, 10 Dec 2026.** Weeks 1–4 (v0.2 adds §6b, booking history). For review by
+> Roger and Ahmad.
 > The web tier still codes only against [message-contract.md](message-contract.md); §7 lists
 > what this back-end adds to it.
 
@@ -100,6 +101,10 @@ a real failure detector and majority rule, the bully election, moving the coordi
 `fairslot_coordinator:recover/0`), and backup reassignment and rejoin. A rejoining node needs
 only `set_backup(Part, Node)` on the primary, because the snapshot path already exists.
 
+*Update 10 Dec:* Ahmad's `fairslot_failover` now also elects a new coordinator (the lowest
+surviving node) when the coordinator dies, starts it there, and gives promoted partitions a
+surviving node as their new backup.
+
 ## 6. 2PC participant
 
 This answers the open questions of [2pc-protocol.md](2pc-protocol.md):
@@ -117,6 +122,29 @@ This answers the open questions of [2pc-protocol.md](2pc-protocol.md):
   applied: they come from the decision log.
 - Tested: a participant node dies after voting yes; its backup takes the prepared hold
   over, asks the coordinator and commits (`fairslot_cluster_dist_tests`).
+
+## 6b. Booking history to SQL (week 4)
+
+The proposal keeps booking history in the web tier's SQL database, written asynchronously.
+The database (H2 locally, MySQL on the web VM) is reachable only through the web tier's JDBC
+layer, and OTP has no SQL driver. So the back-end **ships** the history and the web tier
+**writes** it. The format is in contract §5b.
+
+- `fairslot_resources` queues `{BookingId, Status} => Record` in the replicated `history`
+  table on every booking status change: `booked` (confirm, accepted offer, bundle commit),
+  `checked_in`, `cancelled`, `no_show`. The record goes into the same write batch as the
+  change, so it reaches the backup before the user's reply, and a takeover keeps it.
+- The primary flushes the table every `history_flush_ms` (1 s), at most `history_batch` (200)
+  records per message. It sends to the `history` mailbox of every web node and deletes what
+  is acked. Records unacked after `history_retry_ms` (5 s) are sent again. Holds and offers
+  that never became bookings leave no history.
+- Web side: `JInterfaceBackend` registers the `history` mailbox and hands each batch to
+  `HistoryDao.record` on its own thread. It acks only after the batch is written.
+  `GET /api/history` reads it back.
+- Tested in `fairslot_backend_tests` (every status, resend after a lost batch, bundles,
+  no-shows), in `fairslot_cluster_dist_tests` (history queued on a node that dies is
+  delivered by its backup), and end to end in `BackendHistoryIntegrationTest` (real Erlang
+  node → JInterface → H2) plus `HistoryDaoTest`.
 
 ## 7. For the message contract (next version)
 
@@ -138,3 +166,5 @@ This answers the open questions of [2pc-protocol.md](2pc-protocol.md):
   re-fetch on reconnect.
 - Deadlines are wall-clock times, so they move with clock skew between nodes. That is
   Ahmad's clock-skew check.
+- The history queue grows while no web node is up (bounded only by the bookings made
+  meanwhile). `booking_history` lags the back-end by about a second.

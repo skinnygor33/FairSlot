@@ -1,6 +1,6 @@
 # Message contract: web tier ↔ Erlang back-end
 
-> **Status: DRAFT v0.4** — proposed by Roger, to be reviewed by Macarena and Ahmad.
+> **Status: DRAFT v0.5** — proposed by Roger, to be reviewed by Macarena and Ahmad.
 > Change it freely, but bump the version and tell the other person: both sides code
 > against this file.
 >
@@ -14,6 +14,8 @@
 >   adds: IDs name their partition and are opaque (§1), ID-only ops go to the coordinator
 >   (§3), error `unavailable` and the extra bundle errors (§3), quota shards in the map (§4),
 >   and one takeover can move several partitions with the same epoch (§5).
+> - v0.5 (10 Dec): booking history, sent by the back-end to the web tier's `history`
+>   mailbox and written to `booking_history` (§5b, Macarena, week 4).
 
 The web tier (Java) joins the Erlang cluster as a **hidden node** through JInterface
 and exchanges plain Erlang terms with the back-end. Inter-node messages between Erlang
@@ -148,9 +150,38 @@ the old owner. The user
 sees the failover delay, not an extra 5 s timeout. If the old owner was also the
 coordinator, the web tier fetches a full map instead, asking `node` first.
 
+## 5b. Booking history (async history to SQL)
+
+The Erlang back-end is the source of truth for bookings. `booking_history` in the web tier's
+database is a copy for the user's history page, written **asynchronously**: a booking request
+never waits for SQL.
+
+Every booking status change queues a record in the owning partition. The record is
+replicated like the rest of its state, so it survives a failover. About once a second the
+primary sends the queue to the mailbox registered as **`history`** on the web node(s):
+
+```erlang
+{history, 'fairslot_web@<host>'} ! {fs_history, From, [Record]}
+%% From   :: pid()   the partition; acks go there
+%% Record :: #{key, booking_id, user, resource_id, slot_start, status, at}
+%%   key    :: {BookingId, Status}   opaque: echo it back unchanged
+%%   status :: booked | checked_in | cancelled | no_show
+%%   at     :: ms since epoch, when it happened
+```
+
+Once the batch is in SQL, the web tier answers `From ! {fs_history_ack, [Key]}`, and the
+back-end deletes those records. Unacked records are sent again after 5 s, so the web tier
+writes idempotently: one row per booking, and a status replaces only an earlier one
+(`booked < checked_in < cancelled | no_show`), whatever order records arrive in. A record that
+can never be written (unknown user or resource) is logged and acked. If the database is down,
+nothing is acked and the back-end keeps the records.
+
+The web tier serves the history as `GET /api/history` (the logged-in user's rows). With the
+mock back-end it stays empty.
+
 ## 6. Open questions
 
 - [ ] Hold length 5 min, offer 10 min, check-in window 15 min, quota 10 h/week: confirm in the spec.
 - [ ] Does `availability` need a whole day, or a week view for the UI?
-- [ ] Booking history: the back-end writes it to SQL asynchronously (Macarena, week 4). Until then the web tier keeps no history.
+- [x] Booking history: the back-end sends it to the web tier, which writes it to SQL asynchronously (§5b, week 4).
 - [ ] Event delivery if the web node is down: drop (browsers re-fetch on reconnect) or buffer?

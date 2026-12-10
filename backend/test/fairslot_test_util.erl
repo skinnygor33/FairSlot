@@ -2,7 +2,8 @@
 %% §2), collect pushed events like the web tier's `events` mailbox, and wait for conditions.
 -module(fairslot_test_util).
 -export([req/3, req/4, req_id/0, start_collector/0, stop_collector/0, events/0, events/1,
-         wait_event/1, wait/1, wait/2, slot/2, current_hour/0, start_app/1, stop_app/0]).
+         wait_event/1, wait/1, wait/2, slot/2, current_hour/0, start_app/1, stop_app/0,
+         start_history_sink/1, stop_history_sink/0, history/0]).
 
 -define(HOUR, 3600000).
 -define(DAY, 86400000).
@@ -38,6 +39,38 @@ collect(Tab) ->
         stop ->
             ok
     end.
+
+%% A process registered as `history` that plays the web tier's history writer: it keeps
+%% every record and acks it, except the first IgnoreBatches messages (to test resends).
+start_history_sink(IgnoreBatches) ->
+    Tab = ets:new(fairslot_test_history, [public, bag, named_table]),
+    Pid = spawn(fun() -> sink(Tab, IgnoreBatches) end),
+    register(history, Pid),
+    Tab.
+
+sink(Tab, Ignore) ->
+    receive
+        {fs_history, _From, Records} when Ignore > 0 ->
+            [ets:insert(Tab, {ignored, R}) || R <- Records],
+            sink(Tab, Ignore - 1);
+        {fs_history, From, Records} ->
+            [ets:insert(Tab, {written, R}) || R <- Records],
+            From ! {fs_history_ack, [maps:get(key, R) || R <- Records]},
+            sink(Tab, 0);
+        stop ->
+            ok
+    end.
+
+stop_history_sink() ->
+    case whereis(history) of
+        undefined -> ok;
+        Pid -> unregister(history), Pid ! stop
+    end,
+    catch_delete(fairslot_test_history).
+
+%% Records written so far, as {BookingId, Status}.
+history() ->
+    lists:usort([{B, St} || {written, #{booking_id := B, status := St}} <- ets:tab2list(fairslot_test_history)]).
 
 stop_collector() ->
     case whereis(events) of
