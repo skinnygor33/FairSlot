@@ -23,15 +23,15 @@ import java.util.regex.Pattern;
  *
  * <pre>
  * java demo/Demo5Failover.java [baseUrl] [room] [equipment] [date]
- * java demo/Demo5Failover.java http://localhost:8080 room:B2-201 equip:proj-01 2026-12-11
+ * java demo/Demo5Failover.java http://localhost:8080 room:B1-101 equip:proj-01 2026-12-11
  * </pre>
- * Defaults: http://localhost:8080, room:B2-201, equip:proj-01, tomorrow. Exit code 0 = PASS.
+ * Defaults: http://localhost:8080, room:B1-101, equip:proj-01, tomorrow. Exit code 0 = PASS.
  */
 public class Demo5Failover {
 
     public static void main(String[] args) throws Exception {
         String base = args.length > 0 ? args[0] : "http://localhost:8080";
-        String room = args.length > 1 ? args[1] : "room:B2-201";
+        String room = args.length > 1 ? args[1] : "room:B1-101";
         String equip = args.length > 2 ? args[2] : "equip:proj-01";
         String date = args.length > 3 ? args[3] : LocalDate.now().plusDays(7).toString();
 

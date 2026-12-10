@@ -38,6 +38,7 @@ start_cluster() {
         export FAIRSLOT_BACKEND=jinterface
         export FAIRSLOT_ERLANG_NODES="fairslot_a@${HOST},fairslot_b@${HOST},fairslot_c@${HOST}"
         export FAIRSLOT_COOKIE="$COOKIE"
+    export FAIRSLOT_WEB_NODE="${FAIRSLOT_WEB_NODE:-fairslot_web@${HOST}}"
         if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
             export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
         fi
