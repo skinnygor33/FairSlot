@@ -59,8 +59,9 @@ class PartitionMovedRerouteTest {
     static void startFakeNodes() throws Exception {
         Assumptions.assumeTrue(onPath("erl"), "Erlang not installed: skipping (EPMD is needed)");
         long pid = ProcessHandle.current().pid();
-        a = new FakeGateway(newNode("fs_rr_a_" + pid));
-        b = new FakeGateway(newNode("fs_rr_b_" + pid));
+        // `@localhost`: the machine's host name may not resolve (e.g. on macOS)
+        a = new FakeGateway(newNode("fs_rr_a_" + pid + "@localhost"));
+        b = new FakeGateway(newNode("fs_rr_b_" + pid + "@localhost"));
         // Before the failover both nodes agree: epoch 1, p1 and p3 on A, p2 on B, coordinator B.
         Map<String, String> partitions = Map.of("p1", a.name(), "p2", b.name(), "p3", a.name());
         a.map = partitionMap(1, b.name(), partitions);
@@ -81,7 +82,7 @@ class PartitionMovedRerouteTest {
     void startBackend() throws Exception {
         a.reset();
         b.reset();
-        backend = new JInterfaceBackend("fs_rr_web_" + System.nanoTime(), COOKIE, List.of(a.name(), b.name()), TIMEOUT_MS);
+        backend = new JInterfaceBackend("fs_rr_web_" + System.nanoTime() + "@localhost", COOKIE, List.of(a.name(), b.name()), TIMEOUT_MS);
         backend.refreshPartitionMap();
         a.requests.clear();
         b.requests.clear();

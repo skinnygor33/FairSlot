@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -55,22 +54,21 @@ class JInterfaceStubIntegrationTest {
         run(new ProcessBuilder("erlc", "-o", out.toString(), stub.toString()));
 
         String name = "fs_it_" + ProcessHandle.current().pid();
-        ProcessBuilder pb = new ProcessBuilder("erl", "-sname", name, "-setcookie", COOKIE, "-noshell",
+        ProcessBuilder pb = new ProcessBuilder("erl", "-sname", name + "@localhost", "-setcookie", COOKIE, "-noshell",
                 "-pa", out.toString(), "-eval", "fairslot_stub:start()");
         pb.environment().put("FAIRSLOT_STUB_HOLD_MS", String.valueOf(STUB_HOLD_MS));
         pb.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         erl = pb.start();
 
-        // Same short host name rule as erl -sname and JInterface's OtpLocalNode.
-        String host = InetAddress.getLocalHost().getHostName();
-        erlNode = name + "@" + (host.contains(".") ? host.substring(0, host.indexOf('.')) : host);
+        // `@localhost` on both sides: the machine's host name may not resolve (e.g. on macOS).
+        erlNode = name + "@localhost";
 
         // OtpNode registers with EPMD when it is created, and EPMD is started by erl:
         // retry until erl is up, then until the stub's gateway answers.
         long deadline = System.currentTimeMillis() + 20_000;
         while (backend == null) {
             try {
-                backend = new JInterfaceBackend("fs_web_it_" + ProcessHandle.current().pid(), COOKIE, List.of(erlNode), 2000);
+                backend = new JInterfaceBackend("fs_web_it_" + ProcessHandle.current().pid() + "@localhost", COOKIE, List.of(erlNode), 2000);
             } catch (IOException e) {
                 waitOrFail(deadline, e);
             }
