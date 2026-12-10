@@ -39,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <pre>
  * node A owns p1 (room:B1-101)          node B owns p2 (room:B2-201) and is the coordinator
+ *          and p3 (equip:proj-01)
  * </pre>
  */
 class PartitionMovedRerouteTest {
@@ -47,6 +48,7 @@ class PartitionMovedRerouteTest {
     static final long TIMEOUT_MS = 5000;
     static final String ROOM_A = "room:B1-101";
     static final String ROOM_B = "room:B2-201";
+    static final String EQUIP_A = "equip:proj-01";
     static final long SLOT = 1_795_680_000_000L;
 
     static FakeGateway a;
@@ -59,8 +61,8 @@ class PartitionMovedRerouteTest {
         long pid = ProcessHandle.current().pid();
         a = new FakeGateway(newNode("fs_rr_a_" + pid));
         b = new FakeGateway(newNode("fs_rr_b_" + pid));
-        // Before the failover both nodes agree: epoch 1, p1 on A, p2 on B, coordinator B.
-        Map<String, String> partitions = Map.of("p1", a.name(), "p2", b.name());
+        // Before the failover both nodes agree: epoch 1, p1 and p3 on A, p2 on B, coordinator B.
+        Map<String, String> partitions = Map.of("p1", a.name(), "p2", b.name(), "p3", a.name());
         a.map = partitionMap(1, b.name(), partitions);
         b.map = partitionMap(1, b.name(), partitions);
     }
@@ -126,6 +128,26 @@ class PartitionMovedRerouteTest {
         a.pushEvent(backend.nodeName(), 1, "p1", a.name());   // late copy of an old event
         Thread.sleep(200);
         assertEquals(b.name(), backend.partitionMap().nodeFor(ROOM_A));
+    }
+
+    @Test
+    void severalPartitionsMovedInOneEpoch() throws Exception {
+        // The back-end moves every partition of a dead node with one epoch and sends one event
+        // per partition, from every node: the second partition must not be dropped as "old".
+        a.silent = true;
+        long t0 = System.currentTimeMillis();
+        CompletableFuture<Map<String, Object>> hold = CompletableFuture.supplyAsync(() -> call("rr-4", EQUIP_A));
+        assertNotNull(a.requests.poll(2, TimeUnit.SECONDS));
+        a.pushEvent(backend.nodeName(), 2, "p1", b.name());
+        b.pushEvent(backend.nodeName(), 2, "p1", b.name());   // B's copy of the same event
+        b.pushEvent(backend.nodeName(), 2, "p3", b.name());
+
+        hold.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        long elapsed = System.currentTimeMillis() - t0;
+        assertEquals(b.name(), backend.partitionMap().nodeFor(ROOM_A));
+        assertEquals(b.name(), backend.partitionMap().nodeFor(EQUIP_A));
+        assertEquals(2, backend.partitionMap().epoch());
+        assertTrue(elapsed < 2000, "rerouted after " + elapsed + " ms, should not wait for the timeout");
     }
 
     @Test
@@ -195,8 +217,8 @@ class PartitionMovedRerouteTest {
             pk[i] = bin(e.getKey());
             pv[i++] = new OtpErlangAtom(e.getValue());
         }
-        OtpErlangMap resources = new OtpErlangMap(new OtpErlangObject[] {bin(ROOM_A), bin(ROOM_B)},
-                new OtpErlangObject[] {bin("p1"), bin("p2")});
+        OtpErlangMap resources = new OtpErlangMap(new OtpErlangObject[] {bin(ROOM_A), bin(ROOM_B), bin(EQUIP_A)},
+                new OtpErlangObject[] {bin("p1"), bin("p2"), bin("p3")});
         return map("epoch", new OtpErlangLong(epoch), "coordinator", new OtpErlangAtom(coordinator),
                 "partitions", new OtpErlangMap(pk, pv), "resources", resources);
     }

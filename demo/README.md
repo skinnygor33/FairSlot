@@ -10,6 +10,7 @@ java demo/Demo2Quota.java [baseUrl] [user] [sessions] [requestsPerSession] [date
 java demo/Demo3Waitlist.java [baseUrl] [resourceId] [date]          # cancellation, seconds
 java demo/Demo3Waitlist.java [baseUrl] [resourceId] --no-show       # missed check-in, ~16 min
 java demo/Demo4Bundle.java [baseUrl] [room] [equipment] [date] [racers]
+java demo/Demo5Failover.java [baseUrl] [room] [equipment] [date]    # see deploy/README.md
 ```
 
 | # | Scenario | Script | Status |
@@ -18,7 +19,7 @@ java demo/Demo4Bundle.java [baseUrl] [room] [equipment] [date] [racers]
 | 2 | Quota: one student, many sessions | `Demo2Quota.java` | ready |
 | 3 | Waitlist and no-show: live offer in the browser | `Demo3Waitlist.java` | ready |
 | 4 | Bundle booking: room + projector on two nodes | `Demo4Bundle.java` | ready |
-| 5 | Failure: kill a node, including the coordinator mid-bundle | — | week 4 (Ahmad) |
+| 5 | Failure: kill a node, including the coordinator | `Demo5Failover.java` (Ahmad, branch `deploy/cluster-setup`) | ready |
 
 Defaults target `http://localhost:8080` and tomorrow's date, using the demo accounts
 (`student01`..`student50`, password `fairslot`). On the cloud VMs, pass the web VM's URL
@@ -54,6 +55,21 @@ Results of 18 simultaneous requests:
 Quota after: 10/10 hours
 PASS: the weekly quota was never exceeded.
 ```
+
+**Against the real back-end** (8 Dec 2026): demos 1–4 all PASS against Macarena's three
+Erlang nodes (branch `macarena`, all on one PC), with the web tier started as
+`FAIRSLOT_BACKEND=jinterface FAIRSLOT_ERLANG_NODES=fairslot_a@localhost,fairslot_b@localhost,fairslot_c@localhost FAIRSLOT_WEB_NODE=fairslot_web@localhost`.
+The IDs then look like `b-2@rooms-B1`, and demo 4's bundle commits on two nodes
+(`b-1@rooms-B2` on `fairslot_b`, `b-1@equip-pool` on `fairslot_c`). After killing `fairslot_c`,
+the web tier moved `equip-pool` and `quota-2` to `fairslot_a` on the `partition_moved` events,
+and the next hold on the projector was answered in 35 ms.
+
+**Demo 5** (10 Dec 2026, Ahmad's back-end with coordinator election): PASS killing
+`fairslot_a`, the coordinator. The web tier got `partition_moved` for `rooms-B1` and `quota-0`,
+fetched the new map from `fairslot_b` (the new coordinator), and the bundle after the crash
+committed. With the default resources (`room:B2-201`, `equip:proj-01`) nothing booked lives on
+`fairslot_a`, so pass `room:B1-101` to show a booking surviving on the promoted backup:
+`java demo/Demo5Failover.java http://localhost:8080 room:B1-101 equip:proj-01`.
 
 Demos 3 and 4 against the dev server (mock back-end), 3 Dec 2026:
 
