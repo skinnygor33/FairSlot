@@ -19,7 +19,7 @@ java demo/Demo5Failover.java [baseUrl] [room] [equipment] [date]    # see deploy
 | 2 | Quota: one student, many sessions | `Demo2Quota.java` | ready |
 | 3 | Waitlist and no-show: live offer in the browser | `Demo3Waitlist.java` | ready |
 | 4 | Bundle booking: room + projector on two nodes | `Demo4Bundle.java` | ready |
-| 5 | Failure: kill a node, including the coordinator | `Demo5Failover.java` (Ahmad, branch `deploy/cluster-setup`) | ready |
+| 5 | Failure: kill a node, including the coordinator | `Demo5Failover.java` (Ahmad), through `deploy/run-cluster.sh demo5` and `demo5-isolate` | ready |
 
 Defaults target `http://localhost:8080` and tomorrow's date, using the demo accounts
 (`student01`..`student50`, password `fairslot`). On the cloud VMs, pass the web VM's URL
@@ -70,6 +70,11 @@ fetched the new map from `fairslot_b` (the new coordinator), and the bundle afte
 committed. With the default resources (`room:B2-201`, `equip:proj-01`) nothing booked lives on
 `fairslot_a`, so pass `room:B1-101` to show a booking surviving on the promoted backup:
 `java demo/Demo5Failover.java http://localhost:8080 room:B1-101 equip:proj-01`.
+
+**All five again** (13 Dec 2026, `deploy/run-cluster.sh`, back-end v0.3): PASS, with demo 5 both
+crashing `fairslot_a` (`demo5`) and cutting it off from the other two (`demo5-isolate`). In
+both, `fairslot_a` then comes back, receives the state and gets its partitions again. Demo 4
+is now also reliable under contention: before, the 10 racing bundles could all be refused.
 
 Demos 3 and 4 against the dev server (mock back-end), 3 Dec 2026:
 

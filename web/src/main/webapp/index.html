@@ -17,7 +17,7 @@
         </a>
         <div id="who" hidden>
             <span id="live" class="live off" title="Live updates"><i></i><b>live</b></span>
-            <span class="quota" title="Hours booked this week">
+            <span id="quota" class="quota" title="Hours booked this week">
                 <span class="quota-label">This week <strong id="quota-text"></strong></span>
                 <span class="quota-bar"><span id="quota-fill"></span></span>
             </span>
@@ -94,6 +94,10 @@
             <h2>Updates</h2>
             <ul id="log" aria-live="polite"></ul>
             <p id="log-empty" class="sub">Holds, offers and check-in reminders appear here as they happen.</p>
+            <section id="history-view" hidden>
+                <h2>My bookings</h2>
+                <ul id="history"></ul>
+            </section>
         </aside>
     </div>
 </main>

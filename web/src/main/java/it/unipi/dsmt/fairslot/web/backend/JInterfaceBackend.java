@@ -54,7 +54,9 @@ public class JInterfaceBackend implements BookingBackend {
         void write(List<Map<String, Object>> records) throws Exception;
     }
 
-    private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority", BackendException.UNAVAILABLE);
+    /** Failures of the cluster, not of the booking: worth one resend with a fresh map. */
+    private static final Set<String> RETRY_REASONS = Set.of("wrong_owner", "stale_epoch", "no_majority",
+            "participant_unavailable", "coordinator_failure", BackendException.UNAVAILABLE);
     private static final Logger LOG = Logger.getLogger(JInterfaceBackend.class.getName());
     /** Wakes a waiting request whose node lost its partition; also returned by {@link #request}. */
     static final OtpErlangAtom REROUTE = new OtpErlangAtom("fs_reroute");

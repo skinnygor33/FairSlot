@@ -25,7 +25,9 @@ public class ApiError extends RuntimeException {
             Map.entry(BackendException.UNAVAILABLE, 503),
             Map.entry("wrong_owner", 503),
             Map.entry("stale_epoch", 503),
-            Map.entry("no_majority", 503));
+            Map.entry("no_majority", 503),
+            Map.entry("participant_unavailable", 503),
+            Map.entry("coordinator_failure", 503));
 
     private final int status;
     private final String code;

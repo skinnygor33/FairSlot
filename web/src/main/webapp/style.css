@@ -150,14 +150,19 @@ main.band { padding-top: 28px; padding-bottom: 48px; }
 /* ---------- updates ---------- */
 .side { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; position: sticky; top: 16px; }
 .side h2 { font-size: 1.1rem; font-weight: 800; margin-bottom: 8px; }
-#log { list-style: none; padding: 0; margin: 0; font-size: 0.9rem; }
+#log, #history { list-style: none; padding: 0; margin: 0; font-size: 0.9rem; }
 #log:empty { display: none; }
-#log li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
-#log li:last-child { border-bottom: 0; }
-#log li::before { content: ""; width: 8px; height: 8px; margin-top: 7px; border-radius: 50%; background: var(--free); }
+#log li, #history li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+#log li:last-child, #history li:last-child { border-bottom: 0; }
+#log li::before, #history li::before { content: ""; width: 8px; height: 8px; margin-top: 7px; border-radius: 50%; background: var(--free); }
 #log li.error::before { background: var(--error); }
 #log li.error .msg { color: var(--error); }
-#log .when { display: block; color: var(--muted); font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+#log .when, #history .when { display: block; color: var(--muted); font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+
+#history-view { margin-top: 20px; }
+#history li.booked::before { background: var(--mine); }
+#history li.cancelled::before { background: var(--taken); }
+#history li.no_show::before { background: var(--error); }
 
 .empty { background: var(--card); border: 1px dashed var(--line); border-radius: 14px; padding: 28px; text-align: center; color: var(--muted); }
 

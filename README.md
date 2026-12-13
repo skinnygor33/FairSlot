@@ -1,7 +1,7 @@
 # FairSlot
 
 Distributed booking system for university study rooms and lab equipment.
-DSMT project (Prof. Bechini) — Roger Hostalot, Macarena Arriaga.
+DSMT project (Prof. Bechini) — Roger Hostalot, Macarena Arriaga, Ahmad.
 
 A Java web tier (servlets on Tomcat) serves the browser UI and a REST API, and talks over
 JInterface to an Erlang back-end of three nodes that owns all booking state: holds, weekly
@@ -16,6 +16,7 @@ bookings, with primary-backup replication and failover.
 | `web/` | Java web tier: servlets, REST API, WebSocket, UI, SQL (Maven WAR) | Roger |
 | `docs/` | Spec, [message contract](docs/message-contract.md), design decisions | shared |
 | `tools/` | JInterface installer, throwaway Erlang stub for web-tier development | shared |
+| `deploy/` | [Running the whole system](deploy/README.md): one machine or four VMs, and failures on demand | Ahmad |
 | `demo/` | The five demo scenarios as runnable scripts (PASS/FAIL) | shared |
 
 The only coupling between `web/` and `backend/` is
@@ -68,6 +69,12 @@ Web-tier settings (environment variables or `-D` system properties):
 ```sh
 cd backend
 rebar3 compile && rebar3 eunit
+```
+
+The whole system (three Erlang nodes and the web tier) on one machine:
+
+```sh
+deploy/run-cluster.sh start      # then status, crash a, restart a, isolate b, heal b, stop
 ```
 
 ## Working together

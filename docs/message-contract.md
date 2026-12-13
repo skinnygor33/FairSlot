@@ -1,6 +1,6 @@
 # Message contract: web tier ↔ Erlang back-end
 
-> **Status: DRAFT v0.5** — proposed by Roger, to be reviewed by Macarena and Ahmad.
+> **Status: DRAFT v0.6** — proposed by Roger, to be reviewed by Macarena and Ahmad.
 > Change it freely, but bump the version and tell the other person: both sides code
 > against this file.
 >
@@ -16,6 +16,9 @@
 >   and one takeover can move several partitions with the same epoch (§5).
 > - v0.5 (10 Dec): booking history, sent by the back-end to the web tier's `history`
 >   mailbox and written to `booking_history` (§5b, Macarena, week 4).
+> - v0.6 (13 Dec): `{quota}` also returns `no_shows`, and `limit_hours` goes down with repeated
+>   no-shows (§3); bundle errors `participant_unavailable` and `coordinator_failure`, and
+>   `no_majority` on every op, reads and `{partition_map}` included (§3).
 
 The web tier (Java) joins the Erlang cluster as a **hidden node** through JInterface
 and exchanges plain Erlang terms with the back-end. Inter-node messages between Erlang
@@ -79,14 +82,14 @@ resends once with the same `ReqId`. A second timeout returns HTTP 503 to the bro
 | `{join_waitlist, ResId, SlotStart}` | resource owner | `#{position}` | `slot_free`, `already_waiting`, `not_found` |
 | `{accept_offer, OfferId}` | coordinator ¹ | `#{booking_id}` | `offer_expired`, `quota_exceeded`, `not_found` |
 | `{decline_offer, OfferId}` | coordinator ¹ | `#{}` | `not_found` |
-| `{quota}` | coordinator (its gateway forwards to the user's quota shard) | `#{used_hours, limit_hours, week_start}` | — |
-| `{book_bundle, [{ResId, SlotStart}]}` | coordinator | `#{bundle_id, booking_ids => [binary()]}` | `{slot_taken, ResId}`, `quota_exceeded`, `{not_found, ResId}`, `{bad_request, Text}` |
+| `{quota}` | coordinator (its gateway forwards to the user's quota shard) | `#{used_hours, limit_hours, no_shows, week_start}`; `limit_hours` is 10, minus 2 for each no-show after the first in 4 weeks, never below 2 | — |
+| `{book_bundle, [{ResId, SlotStart}]}` | coordinator | `#{bundle_id, booking_ids => [binary()]}` | `{slot_taken, ResId}`, `quota_exceeded`, `{not_found, ResId}`, `{bad_request, Text}`, `{participant_unavailable, Node}`, `coordinator_failure` |
+| `{partition_map}` | any node | see §4 | — |
 
 ¹ These ops carry only an ID, so the web tier cannot tell the owner. It sends them to the
 coordinator, and any gateway forwards them to the partition named in the ID (at most two
 hops). The back-end gateway also forwards any other request whose partition is primary
 elsewhere, and answers `{wrong_owner, Epoch}` only when it cannot.
-| `{partition_map}` | any node | see §4 | — |
 
 Errors that any op may return:
 
@@ -94,8 +97,9 @@ Errors that any op may return:
 |---|---|---|
 | `{wrong_owner, CurrentEpoch}` | this node does not own the resource (any more) | refresh map, resend same `ReqId` |
 | `stale_epoch` | request routed with an older epoch | refresh map, resend same `ReqId` |
-| `no_majority` | node is in a minority partition and stopped serving | try another node |
-| `unavailable` | the partition or the user's quota shard could not be reached | refresh map, resend same `ReqId` once; then HTTP 503 |
+| `no_majority` | node is in a minority partition and stopped serving | get the map from another node, resend same `ReqId` |
+| `unavailable` | the partition, its backup or the user's quota shard could not be reached; the request was not carried out | refresh map, resend same `ReqId` once; then HTTP 503 |
+| `{participant_unavailable, Node}`, `coordinator_failure` | bundles only: a node died during the transaction | refresh map, resend same `ReqId` once; then HTTP 503 |
 | `{bad_request, Text}` | malformed op (e.g. slot not on the hour) | HTTP 400 |
 
 Quota handling stays **inside** the back-end: on `hold` the resource owner reserves the

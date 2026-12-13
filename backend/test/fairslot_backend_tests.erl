@@ -11,7 +11,7 @@
 -define(HOUR, 3600000).
 
 -define(ENV, #{history_flush_ms => 100, history_retry_ms => 300, hold_ms => 400, hold_warn_ms => 200, offer_ms => 400, checkin_window_ms => 400,
-               quota_hours => 3, query_after_ms => 1500, refund_retry_ms => 200}).
+               quota_hours => 3, query_after_ms => 1500, refund_retry_ms => 200, clock_skew_ms => 50}).
 
 backend_test_() ->
     {foreach,
@@ -29,6 +29,8 @@ backend_test_() ->
       {"accepting an offer books the slot and takes an hour", fun accept_offer/0},
       {"check-in window", fun check_in/0},
       {"no-show frees the slot to the waitlist", fun no_show/0},
+      {"repeated no-shows reduce the weekly quota", fun no_show_penalty/0},
+      {"a prepare that arrives after its abort holds nothing", fun late_prepare/0},
       {"bundle through the real coordinator", fun bundle_commits/0},
       {"bundle with a taken slot aborts everywhere", fun bundle_slot_taken/0},
       {"bundle over quota aborts", fun bundle_quota/0},
@@ -196,6 +198,35 @@ no_show() ->
     {ok, #{booking_id := B2}} = req(me(), <<"bob">>, {accept_offer, O}),
     ?assertEqual({ok, #{}}, req(me(), <<"bob">>, {check_in, B2})),
     ?assertEqual(1, used(<<"alice">>)).                  % a no-show keeps the hour counted
+
+no_show_penalty() ->
+    %% quota 3 h; the first no-show is free, each further one costs 2 h, never below 2 h
+    Miss = fun(Room) ->
+                   {ok, #{hold_id := H}} = req(me(), <<"alice">>, {hold, Room, fairslot_test_util:current_hour()}),
+                   {ok, #{booking_id := B}} = req(me(), <<"alice">>, {confirm, H}),
+                   wait_event(fun(Ty, M) -> Ty =:= checkin_missed andalso maps:get(booking_id, M) =:= B end)
+           end,
+    Quota = fun() -> {ok, Q} = req(me(), <<"alice">>, {quota}), maps:with([limit_hours, no_shows], Q) end,
+    ?assertEqual(#{limit_hours => 3, no_shows => 0}, Quota()),
+    Miss(?ROOM),
+    wait(fun() -> Quota() =:= #{limit_hours => 3, no_shows => 1} end),
+    Miss(?ROOM2),
+    wait(fun() -> Quota() =:= #{limit_hours => 2, no_shows => 2} end),
+    ?assertEqual({error, quota_exceeded}, req(me(), <<"alice">>, {hold, ?PROJ, slot(1, 9)})),
+    %% other users are not affected, and the shard's ack empties the outbox
+    {ok, #{limit_hours := 3}} = req(me(), <<"bob">>, {quota}),
+    Strikes = fun(P) -> maps:get(strike, maps:get(tables, fairslot_partition:info(P)), #{}) end,
+    wait(fun() -> Strikes(<<"rooms-B1">>) =:= #{} andalso Strikes(<<"rooms-B2">>) =:= #{} end).
+
+late_prepare() ->
+    T = slot(1, 12),
+    Tx = req_id(),
+    fairslot_gateway ! {fs_2pc, abort, fairslot_map:epoch(), Tx, self()},
+    ?assertEqual(#{}, ack(Tx)),
+    fairslot_gateway ! {fs_2pc, prepare, fairslot_map:epoch(), Tx, self(), <<"alice">>, [{?ROOM, T}, {quota, 1}]},
+    ?assertEqual({no, aborted}, vote(Tx)),
+    ?assertEqual(0, used(<<"alice">>)),
+    ?assertMatch({ok, _}, req(me(), <<"bob">>, {hold, ?ROOM, T})).
 
 bundle_commits() ->
     T = slot(1, 18),
