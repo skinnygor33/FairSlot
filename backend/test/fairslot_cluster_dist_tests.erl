@@ -33,36 +33,9 @@ cluster_test_() ->
             {timeout, 30, fun() -> prepared_survives_crash(Ctx) end}}]
       end}].
 
-setup() ->
-    ensure_epmd(),
-    WasAlive = is_alive(),
-    WasAlive orelse
-        begin
-            %% `localhost`, not the machine's host name, which may not resolve (e.g. on macOS)
-            {ok, _} = net_kernel:start(list_to_atom("fs_web_" ++ os:getpid() ++ "@localhost"),
-                                       #{name_domain => shortnames}),
-            true
-        end,
-    fairslot_test_util:start_collector(),
-    Paths = lists:usort([filename:dirname(code:which(M)) || M <- [fairslot_app, fairslot_test_util]]),
-    Args = lists:append([["-pa", P] || P <- Paths]) ++ ["-setcookie", atom_to_list(erlang:get_cookie())],
-    Peers = [begin
-                 {ok, Pid, Node} = peer:start(#{name => peer:random_name(Tag), host => "localhost", args => Args}),
-                 {Pid, Node}
-             end || Tag <- [fs_a, fs_b, fs_c]],
-    Nodes = [N || {_, N} <- Peers],
-    Env = #{nodes => Nodes, web_nodes => [node()],
-            hold_ms => 3000, hold_warn_ms => 1000, offer_ms => 3000, checkin_window_ms => 3000,
-            quota_hours => 10, query_after_ms => 2000, refund_retry_ms => 300,
-            history_flush_ms => 200, history_retry_ms => 1000},
-    [ok = erpc:call(N, fairslot_test_util, start_app, [Env]) || N <- Nodes],
-    [A, B, C] = Nodes,
-    #{peers => Peers, a => A, b => B, c => C, was_alive => WasAlive}.
+setup() -> fairslot_test_util:start_cluster().
 
-cleanup(#{peers := Peers, was_alive := WasAlive}) ->
-    [try peer:stop(P) catch _:_ -> ok end || {P, _} <- Peers],
-    fairslot_test_util:stop_collector(),
-    WasAlive orelse net_kernel:stop().
+cleanup(Ctx) -> fairslot_test_util:stop_cluster(Ctx).
 
 routing(#{a := A, b := B, c := C}) ->
     {ok, Map} = req(C, <<"web">>, {partition_map}),
@@ -184,12 +157,3 @@ prepared_survives_crash(#{peers := Peers, a := A, c := C}) ->
 
 fairslot_config_quota(User) ->
     <<"quota-", (integer_to_binary(erlang:phash2(User, 3)))/binary>>.
-
-%% Distribution needs EPMD (same approach as fairslot_coordinator_dist_tests).
-ensure_epmd() ->
-    case erl_epmd:names({127, 0, 0, 1}) of
-        {ok, _} -> ok;
-        _ ->
-            spawn(fun() -> os:cmd("epmd -daemon") end),
-            wait(fun() -> element(1, erl_epmd:names({127, 0, 0, 1})) =:= ok end)
-    end.

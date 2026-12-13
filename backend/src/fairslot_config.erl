@@ -17,10 +17,18 @@
                     offer_ms => 10 * 60000,        % a waitlist offer lasts 10 min
                     checkin_window_ms => 15 * 60000,
                     quota_hours => 10,             % per user and week
+                    no_show_free => 1,             % no-shows without consequences ...
+                    no_show_window_ms => 28 * 86400000,   % ... in the last 4 weeks;
+                    no_show_penalty_hours => 2,    % each further one lowers the weekly quota ...
+                    quota_min_hours => 2,          % ... down to this
+                    clock_skew_ms => 1000,         % tolerance of every expiry check between nodes
                     first_hour => 8,               % availability covers 08:00-21:00
                     last_hour => 21,
                     query_after_ms => 10000,       % 2PC: ask the coordinator after 10 s prepared
-                    repl_timeout => 1500,          % wait for the backup's ack
+                    repl_timeout => 1500,          % wait for the backup's ack, or for a new backup
+                    tick_ms => 1000,               % cluster control: compare the map with the live nodes
+                    boot_wait_ms => 10000,         % at start-up, wait this long for nodes not seen yet
+                    election_ms => 500,            % bully: wait for an answer of a higher node
                     quota_timeout => 3000,         % wait for the quota shard on hold / accept
                     prepare_timeout => 4000,       % gateway waits for local partitions (coordinator: 5 s)
                     refund_retry_ms => 2000,
@@ -78,7 +86,7 @@ quota_partition(User) ->
 kind(<<"quota-", _/binary>>) -> quota;
 kind(_) -> resources.
 
-%% The first partition map. Partitions are dealt round-robin over the nodes; the backup of a
+%% The first partition map (fairslot_failover explains the fields). Partitions are dealt round-robin over the nodes; the backup of a
 %% partition is the next node. With nodes [a, b, c]: rooms-B1 a/b, rooms-B2 b/c,
 %% equip-pool c/a, quota-0 a/b, quota-1 b/c, quota-2 c/a. The coordinator is the first node.
 initial_map() ->
@@ -97,7 +105,7 @@ initial_map() ->
                                                         1 -> none;
                                                         _ -> lists:nth(((I + 1) rem N) + 1, Nodes)
                                                     end,
-                                           {P, #{primary => Primary, backup => Backup}}
+                                           {P, #{primary => Primary, backup => Backup, joining => none}}
                                    end, Parts, lists:seq(0, length(Parts) - 1))
              end,
     #{epoch => 1,

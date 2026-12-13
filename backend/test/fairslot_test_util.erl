@@ -3,7 +3,8 @@
 -module(fairslot_test_util).
 -export([req/3, req/4, req_id/0, start_collector/0, stop_collector/0, events/0, events/1,
          wait_event/1, wait/1, wait/2, slot/2, current_hour/0, start_app/1, stop_app/0,
-         start_history_sink/1, stop_history_sink/0, history/0]).
+         start_history_sink/1, stop_history_sink/0, history/0, wait_ready/1,
+         start_cluster/0, stop_cluster/1, kill_node/2, restart_node/2, isolate/2, heal/2]).
 
 -define(HOUR, 3600000).
 -define(DAY, 86400000).
@@ -122,7 +123,106 @@ start_app(Env) ->
     {ok, _} = application:ensure_all_started(fairslot),
     ok.
 
+%% Waits until every partition of the cluster has a primary that serves and an in-sync backup.
+wait_ready(Nodes) ->
+    wait(fun() ->
+                 Maps = [erpc:call(N, fairslot_map, get, []) || N <- Nodes],
+                 #{partitions := Parts} = hd(Maps),
+                 length(lists:usort(Maps)) =:= 1 andalso
+                     lists:all(fun({P, #{primary := Pr, backup := B}}) ->
+                                       lists:member(Pr, Nodes) andalso lists:member(B, Nodes)
+                                           andalso fairslot_partition:is_synced(P, Pr, B)
+                               end, maps:to_list(Parts))
+         end, 300).
+
 stop_app() ->
     application:stop(fairslot),
     [application:unset_env(fairslot, K) || {K, _} <- application:get_all_env(fairslot)],
     ok.
+
+%% ------------------------------------------------------------------ a three-node cluster
+
+%% Three back-end nodes (OTP `peer`); this test node plays the web tier. Returns
+%% #{peers := [{Pid, Node}], a, b, c := Node, was_alive := boolean()}.
+start_cluster() ->
+    ensure_epmd(),
+    WasAlive = is_alive(),
+    WasAlive orelse
+        begin
+            %% `localhost`, not the machine's host name, which may not resolve (e.g. on macOS)
+            {ok, _} = net_kernel:start(list_to_atom("fs_web_" ++ os:getpid() ++ "@localhost"),
+                                       #{name_domain => shortnames, hidden => true}),
+            true
+        end,
+    start_collector(),
+    Nodes = [A, B, C] = [list_to_atom(peer:random_name(Tag) ++ "@localhost") || Tag <- [fs_a, fs_b, fs_c]],
+    Peers = [{start_peer(N), N} || N <- Nodes],
+    [ok = erpc:call(N, ?MODULE, start_app, [cluster_env(Nodes)]) || N <- Nodes],
+    wait_ready(Nodes),
+    #{peers => Peers, a => A, b => B, c => C, was_alive => WasAlive}.
+
+cluster_env(Nodes) ->
+    #{nodes => Nodes, web_nodes => [node()],
+      hold_ms => 3000, hold_warn_ms => 1000, offer_ms => 3000, checkin_window_ms => 3000,
+      quota_hours => 10, query_after_ms => 2000, refund_retry_ms => 300,
+      history_flush_ms => 200, history_retry_ms => 1000, clock_skew_ms => 100,
+      tick_ms => 200, boot_wait_ms => 5000, election_ms => 300}.
+
+%% The control connection is stdio, so a node can be cut off from the others and still be told
+%% to come back. The peers are not linked to the test process (setup runs in its own).
+start_peer(Node) ->
+    [Name, _] = string:split(atom_to_list(Node), "@"),
+    Paths = lists:usort([filename:dirname(code:which(M)) || M <- [fairslot_app, ?MODULE]]),
+    Args = lists:append([["-pa", P] || P <- Paths]) ++ ["-setcookie", atom_to_list(erlang:get_cookie()),
+                                                                "-kernel", "prevent_overlapping_partitions", "false"],
+    {ok, Pid, Node} = peer:start(#{name => Name, host => "localhost", args => Args, connection => standard_io}),
+    true = net_kernel:connect_node(Node),
+    Pid.
+
+stop_cluster(#{peers := Peers, was_alive := WasAlive} = Ctx) ->
+    [try peer:stop(P) catch _:_ -> ok end || {P, _} <- Peers ++ maps:get(restarted, Ctx, [])],
+    stop_collector(),
+    WasAlive orelse net_kernel:stop().
+
+%% A crash: the node is gone without any goodbye.
+kill_node(Node, #{peers := Peers}) ->
+    {Pid, Node} = lists:keyfind(Node, 2, Peers),
+    MRef = monitor(process, Pid),
+    try peer:cast(Pid, erlang, halt, [1, [{flush, false}]]) catch _:_ -> ok end,
+    receive {'DOWN', MRef, process, Pid, _} -> ok after 5000 -> error(still_running) end.
+
+%% Starts a crashed node again under its old name. Returns the new context.
+restart_node(Node, Ctx = #{peers := Peers, a := A, b := B, c := C}) ->
+    Pid = start_peer(Node),
+    ok = erpc:call(Node, ?MODULE, start_app, [cluster_env([A, B, C])]),
+    Ctx#{peers := lists:keystore(Node, 2, Peers, {Pid, Node})}.
+
+%% Cuts the links between Node and the other back-end nodes. The test node (the web tier)
+%% still reaches all of them, which is the worst case for a double booking.
+isolate(Node, Ctx) ->
+    cut(Node, Ctx, 'cut-here', 'cut-there'),         % two different cookies: neither side gets in
+    [erpc:call(Node, erlang, disconnect_node, [N]) || N <- others(Node, Ctx)],
+    ok.
+
+heal(Node, Ctx) ->
+    cut(Node, Ctx, erlang:get_cookie(), erlang:get_cookie()).
+
+cut(Node, Ctx, Here, There) ->
+    [begin
+         erpc:call(Node, erlang, set_cookie, [N, Here]),
+         erpc:call(N, erlang, set_cookie, [Node, There])
+     end || N <- others(Node, Ctx)],
+    ok.
+
+others(Node, #{a := A, b := B, c := C}) ->
+    [A, B, C] -- [Node].
+
+%% Distribution needs EPMD. `os:cmd("epmd -daemon")` never returns on Windows (the daemon
+%% keeps the output pipe open), so start it from a throwaway process and poll.
+ensure_epmd() ->
+    case erl_epmd:names({127, 0, 0, 1}) of
+        {ok, _} -> ok;
+        _ ->
+            spawn(fun() -> os:cmd("epmd -daemon") end),
+            wait(fun() -> element(1, erl_epmd:names({127, 0, 0, 1})) =:= ok end)
+    end.

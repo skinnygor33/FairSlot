@@ -37,10 +37,10 @@ handle_cast(_Msg, S) ->
 
 handle_info(Msg = {fs_req, _, _, From, _, _}, S) when is_pid(From) ->
     fairslot_events:learn(node(From)),
-    route(Msg, 0),
+    route_if_majority(Msg, 0),
     {noreply, S};
 handle_info({fs_fwd, Hops, Msg}, S) ->
-    route(Msg, Hops),
+    route_if_majority(Msg, Hops),
     {noreply, S};
 handle_info({fs_2pc, prepare, Epoch, TxId, Coord, User, Items}, S) ->
     spawn(fun() -> Coord ! {fs_2pc, vote, TxId, me(), prepare_local(Epoch, TxId, User, Items)} end),
@@ -52,6 +52,14 @@ handle_info(_Other, S) ->
     {noreply, S}.
 
 %% ------------------------------------------------------------------ requests
+
+%% A node cut off from the majority stops serving, reads included: its partitions may have
+%% been taken over (proposal §4). The web tier then tries another node.
+route_if_majority(Msg = {fs_req, ReqId, _, From, _, _}, Hops) ->
+    case fairslot_map:has_majority() of
+        true -> route(Msg, Hops);
+        false -> From ! {fs_reply, ReqId, {error, no_majority}}
+    end.
 
 route(Msg = {fs_req, ReqId, _Epoch, From, User, Op}, Hops) ->
     case target(Op, User) of

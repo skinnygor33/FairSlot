@@ -1,27 +1,30 @@
 %% This node's copy of the partition map: which node is primary and backup of each
 %% partition, who the coordinator is, and the epoch (message contract §4).
 %%
-%% Reads go straight to an ETS table; updates go through this process. update/1 installs a
-%% map only if its epoch is newer, and then:
-%%   - pushes `partition_moved` to the web tier for every partition whose primary changed
-%%     (every node does this; the web tier ignores events that are not newer than its map),
-%%   - gives the coordinator the new epoch, if it runs here,
-%%   - tells local primaries about a changed backup.
-%% broadcast/1 installs the map here and sends it to every other back-end node.
+%% Reads go straight to an ETS table; updates go through this process. Only the coordinator
+%% makes new maps (fairslot_failover). It spreads one with publish/1, which installs it only
+%% if a majority of the cluster accepts it, and a node accepts a map only if its epoch is
+%% newer than the one it has. So two nodes can never both get a map through for the same
+%% epoch, and an isolated node cannot change anything.
 %%
-%% Failure detection, election and backup reassignment (Ahmad, week 3) build the new maps;
-%% this module only stores and spreads them.
+%% When a map is installed, this process pushes `partition_moved` to the web tier for every
+%% partition whose primary changed (every node does this; the web tier ignores copies) and
+%% tells fairslot_failover, which starts and stops this node's partitions and coordinator.
 -module(fairslot_map).
 -behaviour(gen_server).
 
--export([start_link/0, get/0, epoch/0, coordinator/0, owner/1, backup/1,
-         local_primaries/0, contract_map/0, update/1, broadcast/1]).
+-export([start_link/0, get/0, epoch/0, coordinator/0, owner/1, assignment/1,
+         local_primaries/0, contract_map/0, up_nodes/0, has_majority/0, is_majority/2,
+         update/1, publish/1, statuses/1]).
 -export([init/1, handle_call/3, handle_cast/2]).
 
 -define(TAB, fairslot_map_tab).
+-define(CALL_TIMEOUT, 1000).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+
+%% ------------------------------------------------------------------ reads
 
 get() ->
     [{map, M}] = ets:lookup(?TAB, map),
@@ -31,17 +34,20 @@ epoch() -> maps:get(epoch, ?MODULE:get()).
 
 coordinator() -> maps:get(coordinator, ?MODULE:get()).
 
-owner(undefined) -> undefined;
 owner(Part) ->
-    case maps:find(Part, maps:get(partitions, ?MODULE:get())) of
-        {ok, #{primary := N}} -> N;
-        error -> undefined
+    case ?MODULE:get() of
+        #{partitions := #{Part := #{primary := N}}} -> N;
+        _ -> undefined
     end.
 
-backup(Part) ->
-    case maps:find(Part, maps:get(partitions, ?MODULE:get())) of
-        {ok, #{backup := N}} -> N;
-        error -> none
+%% This node's role for a partition:
+%%   {primary, Backup, Joining, Epoch} | {backup, Epoch} (also while joining) | {none, Epoch}
+assignment(Part) ->
+    #{epoch := E, partitions := Ps} = ?MODULE:get(),
+    case Ps of
+        #{Part := #{primary := N, backup := B, joining := J}} when N =:= node() -> {primary, B, J, E};
+        #{Part := #{backup := B, joining := J}} when B =:= node(); J =:= node() -> {backup, E};
+        _ -> {none, E}
     end.
 
 local_primaries() ->
@@ -55,13 +61,52 @@ contract_map() ->
       partitions => maps:map(fun(_P, #{primary := N}) -> N end, maps:get(partitions, M)),
       resources => maps:get(resources, M)}.
 
-update(Map) ->
-    gen_server:call(?MODULE, {update, Map}).
+%% Back-end nodes this node is connected to, itself included.
+up_nodes() ->
+    Connected = [node() | nodes()],
+    [N || N <- maps:get(nodes, ?MODULE:get()), lists:member(N, Connected)].
 
-broadcast(Map) ->
-    ok = update(Map),
-    [gen_server:cast({?MODULE, N}, {update, Map}) || N <- maps:get(nodes, Map), N =/= node()],
-    ok.
+%% A node in a minority must not serve (proposal §4): the others may have taken over.
+has_majority() ->
+    is_majority(length(up_nodes()), ?MODULE:get()).
+
+is_majority(Count, #{nodes := Cluster}) ->
+    Count * 2 > length(Cluster).
+
+%% ------------------------------------------------------------------ updates
+
+%% Installs Map here if it is newer. -> ok | {error, {newer, CurrentMap}}
+update(Map) ->
+    gen_server:call(?MODULE, {accept, Map}).
+
+%% Spreads a new map: first the other nodes accept it, and only with a majority this node too.
+%% -> ok | {error, no_majority}
+publish(Map) ->
+    Others = up_nodes() -- [node()],
+    {Replies, _} = gen_server:multi_call(Others, ?MODULE, {accept, Map}, ?CALL_TIMEOUT),
+    Oks = length([ok || {_, ok} <- Replies]),
+    case is_majority(Oks + 1, Map) of
+        true ->
+            case update(Map) of
+                ok -> ok;
+                {error, _} -> {error, no_majority}
+            end;
+        false ->
+            [update(Newer) || {_, {error, {newer, Newer}}} <- Replies],
+            {error, no_majority}
+    end.
+
+%% [{Node, Map, ClockOffsetMs}] of the nodes in Nodes whose back-end is running.
+statuses(Nodes) ->
+    T0 = erlang:system_time(millisecond),
+    {Replies, _} = gen_server:multi_call(Nodes, ?MODULE, status, ?CALL_TIMEOUT),
+    T1 = erlang:system_time(millisecond),
+    [{N, Map, offset(T, T0, T1)} || {N, {Map, T}} <- Replies].
+
+%% How far a clock read at some moment in [T0, T1] is outside that interval.
+offset(T, T0, _) when T < T0 -> T - T0;
+offset(T, _, T1) when T > T1 -> T - T1;
+offset(_, _, _) -> 0.
 
 %% ------------------------------------------------------------------ gen_server
 
@@ -70,37 +115,28 @@ init([]) ->
     ets:insert(?TAB, {map, fairslot_config:initial_map()}),
     {ok, #{}}.
 
-handle_call({update, Map}, _From, S) ->
-    install(Map),
-    {reply, ok, S}.
+handle_call({accept, Map}, _From, S) ->
+    {reply, install(Map), S};
+handle_call(status, _From, S) ->
+    {reply, {?MODULE:get(), erlang:system_time(millisecond)}, S}.
 
 handle_cast({update, Map}, S) ->
-    install(Map),
+    _ = install(Map),
     {noreply, S}.
 
-install(New = #{epoch := E}) ->
-    Old = ?MODULE:get(),
+install(New = #{epoch := E, partitions := NewParts}) ->
+    Old = #{partitions := OldParts} = ?MODULE:get(),
     case E > maps:get(epoch, Old) of
         false ->
-            ok;
+            {error, {newer, Old}};
         true ->
             ets:insert(?TAB, {map, New}),
-            OldParts = maps:get(partitions, Old),
-            maps:foreach(
-              fun(P, #{primary := N, backup := B}) ->
-                      case maps:get(P, OldParts, undefined) of
-                          #{primary := N, backup := B} -> ok;
-                          #{primary := N} when N =:= node() -> quietly(fun() -> fairslot_partition:set_backup(P, B) end);
-                          #{primary := N} -> ok;
-                          _ -> fairslot_events:push(partition_moved, #{epoch => E, partition => P, node => N})
-                      end
-              end, maps:get(partitions, New)),
-            case whereis(fairslot_coordinator) of
+            [fairslot_events:push(partition_moved, #{epoch => E, partition => P, node => N})
+             || {P, #{primary := N}} <- maps:to_list(NewParts),
+                N =/= maps:get(primary, maps:get(P, OldParts, #{}), undefined)],
+            case whereis(fairslot_failover) of
                 undefined -> ok;
-                _ -> quietly(fun() -> fairslot_coordinator:set_epoch(E) end)
+                Pid -> Pid ! map_installed
             end,
             ok
     end.
-
-quietly(F) ->
-    try F() catch _:_ -> ok end.

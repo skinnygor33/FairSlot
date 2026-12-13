@@ -7,9 +7,12 @@
 %%   {event, Type, Map}           push to the web tier (message contract §5)
 %%   {timer, Key, At}             arm a timer for wall-clock time At (ms)
 %%   {refund, ResvId, Token, User}  give an hour back to the user's quota shard
+%%   {strike, BookingId, User, At}  tell the user's quota shard about a no-show
 %%
 %% Timers are data: every deadline lives in the slot record, so a backup that takes over
-%% re-arms them all from timers/2 (takeover + timer restart).
+%% re-arms them all from timers/2 (takeover + timer restart). Deadlines are compared with a
+%% tolerance of clock_skew_ms, so a new primary whose clock is a little ahead does not expire
+%% something early (proposal §4).
 %%
 %% Tables:
 %%   slot    {ResId, Start} => #{state := held | booked | offered | prepared, user, id,
@@ -19,6 +22,7 @@
 %%   expired HoldId | OfferId => hold_expired | offer_expired
 %%   tx      TxId => #{status := prepared | committed | aborted, user, items, at, ids}
 %%   refund  {ResvId, Token} => User       quota hours still to give back
+%%   strike  BookingId => {User, At}       no-shows the quota shard has not confirmed yet
 %%   meta    next => integer()             ID counter (replicated, so IDs stay unique after failover)
 %%   history {BookingId, Status} => Record  booking history not yet written to SQL (outbox,
 %%           replicated; the partition flushes it to the web tier, see fairslot_partition)
@@ -75,12 +79,11 @@ hold(User, ResId, Start, Resv, Ctx = #{now := Now}, S0) ->
     Cfg = cfg(Ctx),
     {HoldId, S1} = new_id(<<"h">>, Ctx, S0),
     Expires = Now + Cfg(hold_ms),
-    S2 = fairslot_store:put(slot, {ResId, Start},
-                            #{state => held, user => User, id => HoldId, expires_at => Expires,
-                              resv => Resv, waitlist => []}, S1),
+    Held = #{state => held, user => User, id => HoldId, expires_at => Expires, resv => Resv, waitlist => []},
+    S2 = fairslot_store:put(slot, {ResId, Start}, Held, S1),
     S3 = fairslot_store:put(ids, HoldId, {ResId, Start}, S2),
     {{ok, #{hold_id => HoldId, expires_at => Expires}}, S3,
-     [{event, slot_taken, #{resource_id => ResId, slot_start => Start}} | hold_timers(HoldId, Expires, Cfg)]}.
+     [{event, slot_taken, #{resource_id => ResId, slot_start => Start}} | hold_timers(Held, Cfg)]}.
 
 release(User, HoldId, Ctx, S) ->
     case lookup(HoldId, held, S) of
@@ -98,13 +101,16 @@ confirm(User, HoldId, Ctx = #{now := Now}, S) ->
             {{error, expired_or(HoldId, not_found, S)}, S, []};
         {_Key, #{user := U}} when U =/= User ->
             {{error, not_holder}, S, []};
-        {Key, Slot = #{expires_at := E}} when Now >= E ->
-            %% the expiry timer has not fired yet (e.g. just after a takeover): expire it now
-            {S1, Fx} = expire_hold(Key, Slot, Ctx, S),
-            {{error, hold_expired}, S1, Fx};
-        {Key, Slot} ->
-            {BookingId, S1, Fx} = book(Key, Slot, Ctx, fairslot_store:del(ids, HoldId, S)),
-            {{ok, #{booking_id => BookingId}}, S1, Fx}
+        {Key, Slot = #{expires_at := E}} ->
+            case Now >= E + skew(Ctx) of
+                true ->
+                    %% the expiry timer has not fired yet (e.g. just after a takeover): expire it now
+                    {S1, Fx} = expire_hold(Key, Slot, Ctx, S),
+                    {{error, hold_expired}, S1, Fx};
+                false ->
+                    {BookingId, S1, Fx} = book(Key, Slot, Ctx, fairslot_store:del(ids, HoldId, S)),
+                    {{ok, #{booking_id => BookingId}}, S1, Fx}
+            end
     end.
 
 cancel(User, BookingId, Ctx = #{now := Now}, S) ->
@@ -123,11 +129,12 @@ cancel(User, BookingId, Ctx = #{now := Now}, S) ->
 
 check_in(User, BookingId, Ctx = #{now := Now}, S) ->
     Window = (cfg(Ctx))(checkin_window_ms),
+    Skew = skew(Ctx),
     case lookup(BookingId, booked, S) of
         not_found -> {{error, not_found}, S, []};
         {_Key, #{user := U}} when U =/= User -> {{error, not_holder}, S, []};
-        {{_, Start}, _} when Now < Start - Window -> {{error, too_early}, S, []};
-        {_Key, #{checkin_by := By}} when Now > By -> {{error, too_late}, S, []};
+        {{_, Start}, _} when Now < Start - Window - Skew -> {{error, too_early}, S, []};
+        {_Key, #{checkin_by := By}} when Now > By + Skew -> {{error, too_late}, S, []};
         {_Key, #{checked_in := true}} -> {{ok, #{}}, S, []};
         {Key, Slot} ->
             S1 = fairslot_store:put(slot, Key, Slot#{checked_in := true}, S),
@@ -155,11 +162,12 @@ join_waitlist(User, ResId, Start, _Ctx, S) ->
     end.
 
 %% Checked before the quota shard is asked.
-check_accept(User, OfferId, #{now := Now}, S) ->
+check_accept(User, OfferId, Ctx = #{now := Now}, S) ->
+    Skew = skew(Ctx),
     case lookup(OfferId, offered, S) of
         not_found -> {error, expired_or(OfferId, not_found, S)};
         {_Key, #{user := U}} when U =/= User -> {error, not_holder};
-        {_Key, #{expires_at := E}} when Now >= E -> {error, offer_expired};
+        {_Key, #{expires_at := E}} when Now >= E + Skew -> {error, offer_expired};
         {_Key, _Slot} -> ok
     end.
 
@@ -249,6 +257,9 @@ abort(TxId, Ctx, S) ->
                                            {SAcc2, FxAcc ++ Fx2}
                                    end, {S, []}, Items),
             {#{}, fairslot_store:put(tx, TxId, Tx#{status := aborted}, S1), Fx};
+        undefined ->
+            %% remember it: a `prepare` that arrives after its `abort` must not hold anything
+            {#{}, fairslot_store:put(tx, TxId, #{status => aborted}, S), []};
         _ ->
             {#{}, S, []}
     end.
@@ -294,22 +305,27 @@ fire(checkin, _Key, #{checked_in := true}, _Ctx, S) ->
     {S, []};
 fire(checkin, Key, Slot = #{user := U, id := Id}, Ctx, S) ->
     %% no-show: the hour stays counted on the quota; the slot goes to the waitlist
-    {S1, Fx} = free_slot(Key, Slot, Ctx, history(Key, Slot, no_show, Ctx, S)),
-    {S1, [{event, checkin_missed, #{user => U, booking_id => Id}} | Fx]}.
+    Now = maps:get(now, Ctx),
+    S1 = fairslot_store:put(strike, Id, {U, Now}, history(Key, Slot, no_show, Ctx, S)),
+    {S2, Fx} = free_slot(Key, Slot, Ctx, S1),
+    {S2, [{event, checkin_missed, #{user => U, booking_id => Id}}, {strike, Id, U, Now} | Fx]}.
 
+%% When a timer acts: the deadline plus the clock tolerance, except the warning.
 deadline({hold_warn, _}, #{expires_at := E}, Cfg) -> E - Cfg(hold_warn_ms);
-deadline({hold_expire, _}, #{expires_at := E}, _Cfg) -> E;
-deadline({offer_expire, _}, #{expires_at := E}, _Cfg) -> E;
-deadline({checkin, _}, #{checkin_by := By}, _Cfg) -> By + 1.   % check-in allowed up to By
+deadline({hold_expire, _}, #{expires_at := E}, Cfg) -> E + Cfg(clock_skew_ms);
+deadline({offer_expire, _}, #{expires_at := E}, Cfg) -> E + Cfg(clock_skew_ms);
+deadline({checkin, _}, #{checkin_by := By}, Cfg) -> By + Cfg(clock_skew_ms) + 1.   % check-in allowed up to By
+
+timer(Key, Slot, Cfg) -> {timer, Key, deadline(Key, Slot, Cfg)}.
 
 %% Every timer the state implies, for a backup that just took over.
 timers(Ctx, S) ->
     Cfg = cfg(Ctx),
     FromSlots = maps:fold(
-                  fun(_Key, #{state := held, id := Id, expires_at := E}, Acc) -> hold_timers(Id, E, Cfg) ++ Acc;
-                     (_Key, #{state := offered, id := Id, expires_at := E}, Acc) -> [{timer, {offer_expire, Id}, E} | Acc];
-                     (_Key, #{state := booked, checked_in := false, id := Id, checkin_by := By}, Acc) ->
-                          [{timer, {checkin, Id}, By + 1} | Acc];
+                  fun(_Key, #{state := held} = Slot, Acc) -> hold_timers(Slot, Cfg) ++ Acc;
+                     (_Key, #{state := offered, id := Id} = Slot, Acc) -> [timer({offer_expire, Id}, Slot, Cfg) | Acc];
+                     (_Key, #{state := booked, checked_in := false, id := Id} = Slot, Acc) ->
+                          [timer({checkin, Id}, Slot, Cfg) | Acc];
                      (_Key, _Slot, Acc) -> Acc
                   end, [], fairslot_store:table(slot, S)),
     FromTx = [{timer, {tx_query, TxId}, At + Cfg(query_after_ms)}
@@ -318,8 +334,8 @@ timers(Ctx, S) ->
 
 %% ------------------------------------------------------------------ helpers
 
-hold_timers(HoldId, Expires, Cfg) ->
-    [{timer, {hold_warn, HoldId}, Expires - Cfg(hold_warn_ms)}, {timer, {hold_expire, HoldId}, Expires}].
+hold_timers(Slot = #{id := Id}, Cfg) ->
+    [timer({hold_warn, Id}, Slot, Cfg), timer({hold_expire, Id}, Slot, Cfg)].
 
 %% Check-in closes 15 min after the start, or 15 min after booking for a slot that already
 %% started (e.g. taken over from a no-show through the waitlist).
@@ -331,7 +347,7 @@ book(Key = {_R, Start}, Slot, Ctx = #{now := Now}, S0) ->
     S2 = fairslot_store:put(slot, Key, Booked, S1),
     S3 = fairslot_store:put(ids, BookingId, Key, S2),
     S4 = history(Key, Booked, booked, Ctx, S3),
-    {BookingId, S4, [{timer, {checkin, BookingId}, CheckinBy + 1}]}.
+    {BookingId, S4, [timer({checkin, BookingId}, Booked, cfg(Ctx))]}.
 
 %% Queues a booking history record (async history to SQL, week 4). Written in the same
 %% replicated batch as the change itself, so a record is never lost in a failover; the
@@ -365,12 +381,12 @@ free_slot(Key = {R, Start}, Slot, Ctx = #{now := Now}, S0) ->
         [Next | Rest] when Now < Start + ?HOUR ->
             {OfferId, S2} = new_id(<<"o">>, Ctx, S1),
             Expires = Now + (cfg(Ctx))(offer_ms),
-            S3 = fairslot_store:put(slot, Key, #{state => offered, user => Next, id => OfferId,
-                                                 expires_at => Expires, waitlist => Rest}, S2),
+            Offered = #{state => offered, user => Next, id => OfferId, expires_at => Expires, waitlist => Rest},
+            S3 = fairslot_store:put(slot, Key, Offered, S2),
             S4 = fairslot_store:put(ids, OfferId, Key, S3),
             {S4, [{event, offer, #{user => Next, offer_id => OfferId, resource_id => R,
                                    slot_start => Start, expires_at => Expires}},
-                  {timer, {offer_expire, OfferId}, Expires}]};
+                  timer({offer_expire, OfferId}, Offered, cfg(Ctx))]};
         _ ->
             {fairslot_store:del(slot, Key, S1), [{event, slot_freed, #{resource_id => R, slot_start => Start}}]}
     end.
@@ -396,3 +412,5 @@ new_id(Prefix, #{partition := P}, S) ->
      fairslot_store:put(meta, next, N + 1, S)}.
 
 cfg(#{cfg := Cfg}) -> Cfg.
+
+skew(Ctx) -> (cfg(Ctx))(clock_skew_ms).

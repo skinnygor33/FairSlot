@@ -125,10 +125,15 @@ resent_request_joins_same_transaction(_Tab) ->
         R1 = receive {fs_reply, <<"tx-7">>, A} -> A after 2000 -> error(no_reply) end,
         R2 = receive {fs_reply, <<"tx-7">>, B} -> B after 2000 -> error(no_reply) end,
         ?assertEqual(R1, R2),
-        ?assertEqual(1, fake_participant:prepares(fake_rooms)),
-        %% and after it finished, a third copy gets the stored result without a new prepare
-        ?assertEqual(R1, book(<<"tx-7">>, bundle())),
-        ?assertEqual(1, fake_participant:prepares(fake_rooms))
+        ?assertEqual(1, fake_participant:prepares(fake_equip)),
+        %% an unreachable participant is not an answer about the booking: a later copy tries again
+        wait_done(<<"tx-7">>),
+        fake_participant:set(fake_equip, #{}),
+        R3 = {ok, _} = book(<<"tx-7">>, bundle()),
+        ?assertEqual(2, fake_participant:prepares(fake_equip)),
+        %% but once the bundle has a result, every further copy gets that one without a new prepare
+        ?assertEqual(R3, book(<<"tx-7">>, bundle())),
+        ?assertEqual(2, fake_participant:prepares(fake_equip))
     end.
 
 recovery_finishes_logged_transactions(_Tab) ->

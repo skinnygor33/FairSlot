@@ -1,7 +1,9 @@
-# Erlang back-end: design notes (Macarena, weeks 1–3)
+# Erlang back-end: design notes
 
-> **Status: v0.2, 10 Dec 2026.** Weeks 1–4 (v0.2 adds §6b, booking history). For review by
-> Roger and Ahmad.
+> **Status: v0.3, 13 Dec 2026.** v0.2 added §6b (booking history). v0.3 rewrites replication
+> (§4) and failover (§5), and adds the no-show penalty and the clock-skew tolerance (§3).
+> It changes Ahmad's `fairslot_failover` and Roger's coordinator and decision log: for review
+> by both.
 > The web tier still codes only against [message-contract.md](message-contract.md); §7 lists
 > what this back-end adds to it.
 
@@ -12,16 +14,21 @@
 | `fairslot_gateway` | `fairslot_gateway` | Entry point for the web tier and for 2PC. Routes, never executes. |
 | `fairslot_p_<partition>` | `fairslot_partition` | One per partition the node is primary **or backup** of. |
 | `fairslot_map` | `fairslot_map` | This node's copy of the partition map (ETS for reads). |
-| `fairslot_failover` | `fairslot_failover` | Minimal takeover trigger on `nodedown` (placeholder for Ahmad's detector). |
-| `fairslot_coordinator`, `fairslot_decision_log` | Roger's | Only on the coordinator node. |
+| `fairslot_failover` | `fairslot_failover` | Failure detection, election, partition layout, rejoin (§5). |
+| `fairslot_decision_log` | `fairslot_decision_log` | On every node: the 2PC coordinator's log and its replicas. |
+| `fairslot_coordinator` | `fairslot_coordinator` | Only on the coordinator node. |
+| `fairslot_role_sup` | `fairslot_role_sup` | Supervises the partitions and the coordinator, which come and go with the map. |
 
 The booking rules are pure functions: `fairslot_resources` (holds, bookings, waitlist,
 check-in, 2PC participant) and `fairslot_quota` (weekly counter). They change state only
 through `fairslot_store`, which records every write. That is what gets replicated.
 
-One process per **partition**, not per resource: a bundle's items in one partition are
-prepared atomically, there is one ordered replication stream per partition, and the state is
-still kept per resource inside it.
+**One process per partition, not per resource.** The proposal (§3) says one process per
+resource. We deviate on purpose: a bundle's items in one partition are prepared atomically,
+there is one ordered replication stream per partition, and the unit that fails over is the
+process itself. Requests for one slot are still serialized, which is what the proposal needs
+the process for. The cost is that two resources of the same building share a process. (To be
+mentioned in the report.)
 
 ## 2. Partitions and routing
 
@@ -51,6 +58,8 @@ still kept per resource inside it.
 | Quota-then-slot | On `hold` and `accept_offer` the partition checks the slot locally, then reserves 1 h on the user's quota shard, then places the hold. Partitions are serial, so nobody can take the slot in between. |
 | Quota counter | 10 h per user per week. A reservation counts in the week it is **made** (Monday 00:00 UTC), the same week `{quota}` reports. Reservations are keyed by request ID (holds, offers) or transaction ID (bundles), so a resend after a failover never counts twice. Hours come back one per slot (token = the slot), so a repeated refund is ignored. |
 | Refunds | Release, hold expiry, and cancel before the start give the hour back. A no-show and a cancel after the start do not. Pending refunds sit in a replicated table and are resent until the shard confirms. |
+| No-show penalty | The first no-show in 4 weeks is free. Each further one lowers the weekly limit by 2 h, down to 2 h. The partition sends the strike to the user's shard like a refund (replicated, resent until confirmed, counted once per booking). `{quota}` reports `no_shows` and the reduced `limit_hours`. |
+| Clock skew | Every deadline check tolerates `clock_skew_ms` (1 s): a user is never late because the new primary's clock runs ahead of the old one's. The coordinator compares the clocks and logs a warning beyond that. |
 | Waitlist | Only on a taken slot (`slot_free` otherwise). A freed slot goes to the first user as a 10-min offer. Decline and expiry pass it on. With nobody left, `slot_freed`. |
 | Check-in | Opens 15 min before the start and closes 15 min after it (or 15 min after booking, for a slot that already started). A missed check-in means `checkin_missed`, and the slot goes to the waitlist while part of the hour is left (contract v0.3). |
 | Duplicates | Every non-read result, errors included, is stored under its request ID and replayed on a resend. Transient errors (`unavailable`, `stale_epoch`) are not stored, so the resend runs again. |
@@ -60,50 +69,69 @@ Defaults are in `fairslot_config` and can be overridden through the app environm
 
 ## 4. Replication (primary-backup)
 
-The format the roadmap asks us to agree on Monday:
-
 ```erlang
-%% primary -> {fairslot_p_<Partition>, BackupNode}, gen_server:call, timeout 1.5 s
+%% primary -> {fairslot_p_<Partition>, Node}, gen_server:call
 {repl, Epoch, Seq, Writes}        %% Writes :: [{put, Table, Key, Value} | {del, Table, Key}]
-    -> ok | {error, need_snapshot} | {error, stale_epoch}
-{snapshot, Epoch, Seq, Tables}    %% whole state, when the backup is behind or new
-    -> ok | {error, stale_epoch}
-get_snapshot                      %% a restarted primary process reloads from its backup
-    -> {Seq, Tables}
+    -> ok | {error, need_snapshot | stale_epoch | not_backup}
+{snapshot, Epoch, Seq, Tables}    %% whole state, when the node is behind or new
+    -> ok | {error, stale_epoch | not_backup}
+get_snapshot                      %% a primary that starts empty looks for a copy first
+    -> {Role, Loaded, Seq, Tables}
 ```
 
 - `Seq` counts write batches. A backup applies batch `Seq` only after `Seq-1`. Otherwise it
-  answers `need_snapshot` and the primary sends the whole state.
-- **A request's writes are replicated before the reply.** The writes include the slot, the
-  stored result under the request ID, quota reservations, pending refunds and every
-  deadline. So a confirmed booking, its request ID and its timers are on both nodes before
-  the user sees "booked". This covers what the roadmap lists as quotas, timers and request
-  IDs.
-- If the backup does not answer (timeout or node down), the primary drops it and keeps
-  serving alone. Backup reassignment brings a new one; it gets a snapshot on the next write.
+  answers `need_snapshot` and gets the whole state.
+- **No ack from the backup, no reply to the user** (proposal §4). The writes include the slot,
+  the stored result under the request ID, quota reservations, pending refunds and strikes, and
+  every deadline. If the backup does not ack within `repl_timeout` (1.5 s), the primary drops
+  the write and answers `unavailable`; the web tier resends with the same request ID. The
+  primary never goes on alone: if it did, a node cut off from the others would keep confirming
+  bookings that its backup, promoted meanwhile, knows nothing about.
+- While it waits, the primary re-reads the map before every try, so a replacement backup named
+  in the meantime is used at once and a deposed primary gives up.
+- A refused write may still have reached the backup. If that backup is then promoted, the
+  resent request finds the stored result, so the user gets one consistent answer.
 
-## 5. Takeover
+## 5. Failure detection, election, takeover and rejoin
 
-`fairslot_failover` reacts to `nodedown`. If this node still sees a majority of the configured
-nodes, it takes over every partition it is backup of:
+**Who serves.** A node that does not see a majority of the configured nodes answers
+`no_majority` to everything, reads and the partition map included.
 
-1. `fairslot_partition:promote(Part, NewEpoch)`: the backup becomes primary and **re-arms
-   every timer** from the replicated deadlines. Deadlines that already passed fire at once.
-   It also resends pending refunds and asks the coordinator about prepared bundles.
-2. `fairslot_map:broadcast(NewMap)`: the epoch goes up by 1 and the new map goes to every
-   node. Each node pushes `partition_moved #{epoch, partition, node}` to the web tier, which
-   resends its pending requests with the same request IDs (contract v0.3). Those either get
-   the stored result or run once.
+**Who decides.** Only the coordinator changes the partition map. A new map needs a higher epoch
+and a majority of nodes that accept it (`fairslot_map:publish/1`), so two coordinators cannot
+both succeed. When the coordinator is gone, a **bully election** runs: a node asks the nodes
+before it in the `nodes` list and wins if none answers. The old coordinator does not take the
+job back when it returns.
 
-**Left for Ahmad** (the seams are `promote/2`, `set_backup/2`, `fairslot_map:broadcast/1`):
-a real failure detector and majority rule, the bully election, moving the coordinator
-(`coordinator` in the map, starting `fairslot_coordinator` there and calling
-`fairslot_coordinator:recover/0`), and backup reassignment and rejoin. A rejoining node needs
-only `set_backup(Part, Node)` on the primary, because the snapshot path already exists.
+**Roles follow the map.** A partition process reads its role from the map at every message, so
+there is no moment at which it acts on an old one. A backup that becomes primary re-arms every
+timer from the replicated deadlines (passed ones fire at once), resends pending refunds and
+asks the coordinator about prepared bundles.
 
-*Update 10 Dec:* Ahmad's `fairslot_failover` now also elects a new coordinator (the lowest
-surviving node) when the coordinator dies, starts it there, and gives promoted partitions a
-surviving node as their new backup.
+**Layout.** Each partition is `#{primary, backup, joining}`:
+
+- `backup` has every write the primary acknowledged. Only it may take over.
+- `joining` is receiving the state. It becomes the backup when the primary says it has
+  everything.
+
+| Situation | What the coordinator does |
+|---|---|
+| Primary down | The backup takes over, another node joins. |
+| Backup down | Another node joins. Writes wait until it has the state (milliseconds). |
+| A node is back | It joins its own partitions, becomes their backup, then primary again: state transfer first, then rebalancing to the initial layout. |
+
+Why `joining` exists: an earlier version named the new backup right away. In a test with real
+bookings and a second failure just after the first, that node took over a partition it had
+not received yet, and bookings were lost.
+
+**A restarted node** starts empty and adopts the newest map before it does anything, so it
+cannot act on the initial layout and book slots that are already taken.
+
+**Detection time.** A crash closes the connections and is seen at once. A silent failure (a
+firewall, a frozen machine) is seen after `net_ticktime` (8 s in `backend/run.sh`). Until
+then, writes that need the silent node are refused. OTP's `prevent_overlapping_partitions` must
+be **off**, as in `backend/run.sh`: it cuts healthy links too when one breaks, so one isolated
+node would leave all three without a majority.
 
 ## 6. 2PC participant
 
@@ -120,6 +148,8 @@ This answers the open questions of [2pc-protocol.md](2pc-protocol.md):
   `{fs_2pc, query, …}` to the coordinator in the current map, and keeps asking.
 - Epoch fencing applies only to `prepare` (`{no, stale_epoch}`). Decisions are always
   applied: they come from the decision log.
+- An `abort` for an unknown transaction leaves a marker, so a `prepare` that arrives after it is
+  refused instead of holding the slot for nobody.
 - Tested: a participant node dies after voting yes; its backup takes the prepared hold
   over, asks the coordinator and commits (`fairslot_cluster_dist_tests`).
 
@@ -164,7 +194,10 @@ layer, and OTP has no SQL driver. So the back-end **ships** the history and the 
   never resends, that hour stays counted until the week ends.
 - Events are best effort (sent to the configured, learned and hidden nodes). Browsers
   re-fetch on reconnect.
-- Deadlines are wall-clock times, so they move with clock skew between nodes. That is
-  Ahmad's clock-skew check.
+- With three nodes and two copies, one failure at a time is survived. If a primary **and** its
+  backup are lost before a third node has the state, the partition restarts empty, and the log
+  says so.
+- State is in memory only: stopping all the nodes loses the live bookings. `booking_history`
+  stays in SQL.
 - The history queue grows while no web node is up (bounded only by the bookings made
   meanwhile). `booking_history` lags the back-end by about a second.
