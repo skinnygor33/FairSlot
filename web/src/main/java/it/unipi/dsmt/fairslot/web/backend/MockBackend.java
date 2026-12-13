@@ -33,6 +33,10 @@ public class MockBackend implements BookingBackend {
     static final long OFFER_MS = 10 * 60_000L;
     static final long CHECKIN_WINDOW_MS = 15 * 60_000L;
     static final int QUOTA_HOURS = 10;
+    /** The first no-show in four weeks is free; each further one costs 2 h of quota, down to 2 h. */
+    static final long NO_SHOW_WINDOW_MS = 28 * 24 * HOUR;
+    static final int NO_SHOW_PENALTY_HOURS = 2;
+    static final int QUOTA_MIN_HOURS = 2;
     static final int FIRST_HOUR = 8;
     static final int LAST_HOUR = 21;
 
@@ -46,6 +50,7 @@ public class MockBackend implements BookingBackend {
     private final Map<String, Slot> offers = new HashMap<>();         // offerId -> slot
     private final Map<String, String> expired = new HashMap<>();      // hold/offer id -> reason
     private final Map<String, Integer> quotaUsed = new HashMap<>();   // user -> hours
+    private final Map<String, List<Long>> noShows = new HashMap<>();  // user -> when
     private final Map<String, Object> done = new HashMap<>();         // requestId -> Map or BackendException
     private final List<Runnable> pendingEvents = new ArrayList<>();
     private long nextId = 1;
@@ -348,7 +353,17 @@ public class MockBackend implements BookingBackend {
                 .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
                 .truncatedTo(ChronoUnit.DAYS).toInstant().toEpochMilli();
         return Map.of("used_hours", (long) quotaUsed.getOrDefault(user, 0),
-                "limit_hours", (long) QUOTA_HOURS, "week_start", weekStart);
+                "limit_hours", (long) quotaLimit(user, now), "no_shows", (long) recentNoShows(user, now),
+                "week_start", weekStart);
+    }
+
+    private int recentNoShows(String user, long now) {
+        return (int) noShows.getOrDefault(user, List.of()).stream().filter(at -> at > now - NO_SHOW_WINDOW_MS).count();
+    }
+
+    private int quotaLimit(String user, long now) {
+        int penalised = Math.max(0, recentNoShows(user, now) - 1);
+        return Math.max(QUOTA_MIN_HOURS, QUOTA_HOURS - penalised * NO_SHOW_PENALTY_HOURS);
     }
 
     private Map<String, Object> bookBundle(String user, Object itemsArg, long now) throws BackendException {
@@ -403,6 +418,7 @@ public class MockBackend implements BookingBackend {
         for (Slot s : new ArrayList<>(bookings.values())) {
             if (!s.checkedIn && now > s.checkinBy) {
                 bookings.remove(s.bookingId);
+                noShows.computeIfAbsent(s.user, u -> new ArrayList<>()).add(now);
                 event("checkin_missed", Map.of("user", s.user, "booking_id", s.bookingId));
                 s.bookingId = null;
                 freed(s, now);
@@ -429,7 +445,7 @@ public class MockBackend implements BookingBackend {
     }
 
     private void reserveQuota(String user, int hours) throws BackendException {
-        if (quotaUsed.getOrDefault(user, 0) + hours > QUOTA_HOURS) {
+        if (quotaUsed.getOrDefault(user, 0) + hours > quotaLimit(user, clock.millis())) {
             throw new BackendException("quota_exceeded");
         }
         quotaUsed.merge(user, hours, Integer::sum);

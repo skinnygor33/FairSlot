@@ -16,6 +16,7 @@ const state = {
     ws: null,
     wsRetry: 1000,
     refreshTimer: null,
+    historyTimer: null,
 };
 
 const MESSAGES = {
@@ -29,6 +30,9 @@ const MESSAGES = {
     too_late: 'The check-in window has closed.',
     not_holder: 'That is not yours.',
     unavailable: 'The booking service is not answering. Try again in a moment.',
+    no_majority: 'The booking service is recovering from a failure. Try again in a moment.',
+    participant_unavailable: 'Part of the booking service is not answering. Nothing was booked: try again in a moment.',
+    coordinator_failure: 'The booking service is recovering from a failure. Try again in a moment.',
     bad_credentials: 'Wrong username or password.',
 };
 
@@ -166,12 +170,16 @@ async function showLoggedIn(user) {
     if (!form.date.value) form.date.value = today;
 
     connectWs();
+    refreshHistory();
     await refresh();
 }
 
 function showLoggedOut() {
     state.user = null;
     state.offers.clear();
+    clearTimeout(state.historyTimer);
+    $('history').replaceChildren();
+    $('history-view').hidden = true;
     if (state.ws) state.ws.close();
     $('login-view').hidden = false;
     $('search').hidden = true;
@@ -196,6 +204,7 @@ async function refresh() {
         renderQuota(quota);
         renderSlots(resource, date);
         renderOffers();
+        refreshHistorySoon();
     } catch (e) {
         if (e.status === 401) showLoggedOut();
         else log(e.message, true);
@@ -208,7 +217,36 @@ function refreshSoon() {
     state.refreshTimer = setTimeout(refresh, 150);
 }
 
+const STATUS = { booked: 'Booked', checked_in: 'Checked in', cancelled: 'Cancelled', no_show: 'Missed' };
+
+/** The user's bookings in every room and day. SQL history follows the back-end by about a second. */
+async function refreshHistory() {
+    if (!state.user) return;
+    try {
+        const { bookings } = await api('GET', '/history');
+        $('history').replaceChildren(...bookings.slice(0, 8).map((b) => {
+            const li = el('li', b.status);
+            const text = el('div');
+            text.append(el('span', 'msg', resourceName(b.resource_id)),
+                el('span', 'when', `${dayLabel(b.slot_start)}, ${hour(b.slot_start)} · ${STATUS[b.status] || b.status}`));
+            li.append(text);
+            return li;
+        }));
+        $('history-view').hidden = bookings.length === 0;
+    } catch (e) {
+        // secondary information: the calendar already reports errors
+    }
+}
+
+function refreshHistorySoon() {
+    clearTimeout(state.historyTimer);
+    state.historyTimer = setTimeout(refreshHistory, 1500);
+}
+
 function renderQuota(q) {
+    $('quota').title = q.no_shows > 0
+        ? `Hours booked this week. Missed check-ins in the last 4 weeks: ${q.no_shows} (from the second one on, each lowers the limit)`
+        : 'Hours booked this week';
     $('quota-text').textContent = `${q.used_hours} of ${q.limit_hours} h`;
     $('quota-fill').style.width = `${Math.min(100, (100 * q.used_hours) / q.limit_hours)}%`;
     $('quota-fill').classList.toggle('full', q.used_hours >= q.limit_hours);

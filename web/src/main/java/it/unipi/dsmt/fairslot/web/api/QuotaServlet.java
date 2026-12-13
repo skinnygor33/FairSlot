@@ -7,7 +7,7 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
 
-/** {@code GET /api/quota -> {"used_hours", "limit_hours", "week_start"}} */
+/** {@code GET /api/quota -> {"used_hours", "limit_hours", "no_shows", "week_start"}} */
 @WebServlet("/api/quota")
 public class QuotaServlet extends ApiServlet {
 

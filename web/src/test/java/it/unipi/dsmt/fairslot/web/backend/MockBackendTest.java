@@ -154,6 +154,18 @@ class MockBackendTest {
         assertTrue(events.stream().noneMatch(e -> e.equals("checkin_missed:bob")), events.toString());
     }
 
+    @Test
+    void repeatedNoShowsReduceTheQuota() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            long slot = SLOT + i * HOUR;
+            call("alice", Op.confirm((String) call("alice", Op.hold(ROOM, slot)).get("hold_id")));
+            clock.set(slot + 16 * 60_000L);
+            assertEquals(10L - 2 * i, call("alice", Op.quota()).get("limit_hours"));
+        }
+        assertEquals(3L, call("alice", Op.quota()).get("no_shows"));
+        assertEquals(10L, call("bob", Op.quota()).get("limit_hours"));
+    }
+
     private String offerIdOf(String user) throws BackendException {
         long dayStart = SLOT - (SLOT % (24 * HOUR));
         @SuppressWarnings("unchecked")
